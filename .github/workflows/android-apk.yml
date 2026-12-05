@@ -35,12 +35,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet flet-cli
 
+      - name: Check signing secrets (fail fast with a clear reason)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          # Before this gate the build wasted ~25 min compiling, then Gradle
+          # failed with the cryptic 'SigningConfig "release" is missing
+          # required property "storePassword"' — because an empty
+          # KEYSTORE_BASE64 produced a 0-byte keystore and blank signing
+          # vars. Fail with actionable text instead.
+          missing=0
+          [ -z "$KEYSTORE_BASE64" ]      && echo "::error::secret KEYSTORE_BASE64 is not set" && missing=1
+          [ -z "$KEYSTORE_PASSWORD" ]    && echo "::error::secret KEYSTORE_PASSWORD is not set" && missing=1
+          [ -z "$KEY_PASSWORD" ]         && echo "::error::secret KEY_PASSWORD is not set" && missing=1
+          [ -z "$KEY_ALIAS" ]            && echo "::error::secret KEY_ALIAS is not set" && missing=1
+          if [ "$missing" = "1" ]; then
+            echo "::error::Set repo secrets KEYSTORE_BASE64 (base64 of the .keystore), KEYSTORE_PASSWORD, KEY_PASSWORD, KEY_ALIAS — then re-run. Until then, use the unsigned APK workflow."
+            exit 1
+          fi
+          echo "All four signing secrets present."
+
       - name: Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > $HOME/takide.keystore
           ls -lh $HOME/takide.keystore
+          # a 0-byte decode (bad secret) must not proceed to a 25-min build
+          [ -s "$HOME/takide.keystore" ] || { echo "::error::decoded keystore is empty — KEYSTORE_BASE64 is invalid"; exit 1; }
 
       - name: Pre-fetch serious_python
         run: flet build apk --verbose --yes || true
