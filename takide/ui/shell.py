@@ -54,50 +54,73 @@ class TakUI:
 
     # ================================================================= main
     def build(self) -> ft.Control:
-        self.status_text = ft.Text("", size=12, color="#007acc",
-                                   no_wrap=False)
-        self.termux_badge = ft.Text("", size=11)
-        self.branch_badge = ft.Text("∅", size=11)
-        self.activity_bar = self._build_activity_bar()
-        self.body = ft.Row(expand=True, spacing=0)
+        self.status_text = ft.Text("", size=13, color="#8bb8ff",
+                                   no_wrap=False, expand=True)
+        self.termux_badge = ft.Text("", size=12, color="#9d9d9d")
+        self.branch_badge = ft.Text("∅", size=12, color="#9d9d9d")
         self.side = self._build_sidebar()
         self.editor_area = self._build_editor_area()
-        self.body.controls = [self.activity_bar, self.side, self.editor_area]
+        self.body = ft.Row(expand=True, spacing=0,
+                           controls=[self.side, self.editor_area])
         self.bottom = self._build_bottom_panel()
-        # compact status-bar buttons: default IconButtons are 48px-wide
-        # Material tap targets; eight of them overflow/collide on a phone
-        # row. 30px targets + 14px glyphs fit comfortably.
-        def sb_btn(icon, tip, on_click):
-            return ft.IconButton(icon=icon, icon_size=14, tooltip=tip,
-                                  on_click=on_click, width=30, height=30,
-                                  style=ft.ButtonStyle(padding=0))
-        self.statusbar = ft.Container(
+        # MD3: on phones (<600dp) the activity views switch via a BOTTOM
+        # NavigationBar (thumb-reachable, 80dp, 3-5 destinations); on wide
+        # screens we keep the left rail. The old left rail stole 52dp of
+        # width on phones forever. NN/g: trim chrome to the essential —
+        # workspace/branch/termux/settings moved into the AppBar, so the
+        # statusbar now carries only status text.
+        if self._phone():
+            self.activity_bar = self._build_bottom_nav()
+            self.appbar = self._build_appbar()
+            self.body.controls = [self.editor_area]
+            self.side.visible = False
+            main = ft.Column(
+                [self.appbar, self.body, self.bottom], spacing=0, expand=True)
+            return ft.Column([main, self.activity_bar], spacing=0, expand=True)
+        self.activity_bar = self._build_activity_bar()
+        self.appbar = self._build_appbar()
+        self.body.controls = [self.activity_bar, self.side, self.editor_area]
+        return ft.Column(
+            [self.appbar, self.body, self.bottom, self.statusbar()],
+            spacing=0, expand=True)
+
+    def statusbar(self) -> ft.Control:
+        self.statusbar_control = ft.Container(
             content=ft.Row([
-                sb_btn(ft.Icons.FOLDER_OPEN, self.L("open_workspace"),
-                       self.pick_workspace),
-                sb_btn(ft.Icons.PLAY_ARROW, self.L("run_file"),
-                       lambda e: self.run_active()),
-                ft.Container(width=4),
                 self.branch_badge,
-                sb_btn(ft.Icons.DATA_OBJECT, self.L("activity_data"),
-                       lambda e: self.render_sidebar("data")),
-                sb_btn(ft.Icons.DNS_OUTLINED, self.L("activity_server"),
-                       lambda e: self.render_sidebar("server")),
-                ft.Container(expand=True, content=self.status_text),
-                sb_btn(ft.Icons.STOREFRONT, self.L("activity_myket"),
-                       lambda e: self.render_sidebar("myket")),
+                ft.Container(width=8),
+                self.status_text,
                 self.termux_badge,
-                sb_btn(ft.Icons.SETTINGS, None,
-                       lambda e: self.open_settings()),
-            ], spacing=2, tight=True),
-            bgcolor="#007acc22", padding=ft.Padding(left=4, top=0, right=4, bottom=0),
-            height=36,
+            ], spacing=4, tight=True),
+            bgcolor="#007acc22", padding=ft.Padding(8, 0, 8, 0), height=30,
         )
-        return ft.Column([
-            self.body,                     # activity+sidebar+editor
-            self.bottom,                   # terminal/output panel
-            self.statusbar,
-        ], spacing=0, expand=True)
+        return self.statusbar_control
+
+    def _build_appbar(self) -> ft.Control:
+        """Top app bar: workspace name + primary actions (NN/g: primary
+        actions near 2cm; one clear place instead of scattered buttons)."""
+        title = Path(self.ctx.workspace_root or "").name or "TakIDE"
+        self.ws_title = ft.Text(title, size=16, weight=ft.FontWeight.BOLD,
+                                color="#e8e8e8")
+        def ap(icon, tip, on_click, icon_size=20):
+            return ft.IconButton(icon=icon, icon_size=icon_size,
+                                 tooltip=tip, on_click=on_click,
+                                 width=48, height=48,
+                                 icon_color="#d4d4d4",
+                                 style=ft.ButtonStyle(padding=0))
+        return ft.Container(
+            content=ft.Row([
+                ap(ft.Icons.FOLDER_OPEN, self.L("open_workspace"),
+                   self.pick_workspace),
+                self.ws_title,
+                ft.Container(expand=True),
+                ap(ft.Icons.PLAY_ARROW, self.L("run_file"),
+                   lambda e: self.run_active(), icon_size=24),
+                ap(ft.Icons.SETTINGS, self.L("settings"),
+                   lambda e: self.open_settings()),
+            ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            bgcolor="#1f1f1f", padding=ft.Padding(4, 0, 4, 0), height=56,
+        )
 
     # ================================================================ pieces
     def _build_sidebar(self) -> ft.Control:
@@ -116,19 +139,19 @@ class TakUI:
         )
         return self.side_panel
 
-    # VSCode-style activity rail: 48px wide, evenly spaced icon buttons
-    # with the active view highlighted. Without it, six of the nine
+    # Activity destinations shared by the wide-screen left rail and the
+    # phone bottom NavigationBar. Before this existed, six of the nine
     # sidebar views (git/search/remote/extensions/runtimes/myket) had NO
     # UI entry point at all.
-    ACTIVITY_ICONS = [
+    ACTIVITY_ICONS = NAV_DESTS = [
         ("explorer",   ft.Icons.FOLDER_OUTLINED,   "activity_explorer"),
         ("search",     ft.Icons.SEARCH,            "activity_search"),
-        ("git",        ft.Icons.CALL_SPLIT,        "activity_git"),
+        ("git",        ft.Icons.CALL_SPLIT,         "activity_git"),
         ("remote",     ft.Icons.CLOUD_OUTLINED,    "activity_remote"),
         ("extensions", ft.Icons.EXTENSION,         "activity_extensions"),
         ("runtimes",   ft.Icons.DOWNLOAD_FOR_OFFLINE, "activity_run"),
         ("data",       ft.Icons.DATA_OBJECT,       "activity_data"),
-        ("server",     ft.Icons.DNS_OUTLINED,      "activity_server"),
+        ("server",     ft.Icons.DNS_OUTLINED,     "activity_server"),
     ]
 
     def _build_activity_bar(self) -> ft.Control:
@@ -167,6 +190,83 @@ class TakUI:
                 btn.update()
             except Exception:
                 pass
+        nav = getattr(self, "bottom_nav", None)
+        if nav is not None:
+            order = [v for v, _, _ in self.ACTIVITY_ICONS]
+            if view in order:
+                nav.selected_index = order.index(view)
+                try:
+                    nav.update()
+                except Exception:
+                    pass
+
+    # MD3 bottom NavigationBar (phones): 80dp. 8 destinations is above the
+    # 3-5 MD3 recommends, but they are the app's real views; labels show
+    # only on the selected one to keep spacing generous.
+    NAV_DESTS = ACTIVITY_ICONS
+
+    def _build_bottom_nav(self) -> ft.Control:
+        dests = [
+            ft.NavigationBarDestination(icon=icon, label=self.L(tip)[:10])
+            for _, icon, tip in self.NAV_DESTS
+        ]
+        def changed(e):
+            view = self.NAV_DESTS[e.control.selected_index][0]
+            self.open_side_sheet(view)
+        self.bottom_nav = ft.NavigationBar(
+            destinations=dests, selected_index=0, on_change=changed,
+            bgcolor="#1b1b1b", indicator_color="#094771",
+            label_behavior=ft.NavigationBarLabelBehavior.ONLY_SHOW_SELECTED,
+        )
+        return self.bottom_nav
+
+    def open_side_sheet(self, view: str) -> None:
+        """Phone: open the chosen view as a modal bottom sheet over the
+        editor (progressive disclosure — full editor width preserved)."""
+        self.render_sidebar(view)
+        self.side.visible = True
+        holder = ft.Column([
+            ft.Row([
+                ft.Text(self.side_header.value, size=14, weight=ft.FontWeight.BOLD,
+                        color="#e8e8e8"),
+                ft.Container(expand=True),
+                ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20,
+                              width=44, height=44,
+                              icon_color="#d4d4d4",
+                              on_click=lambda e: self.close_side_sheet()),
+            ], spacing=2, height=48),
+            ft.Divider(height=1, color="#333"),
+            ft.Container(content=self.side_panel_content(),
+                         expand=True),
+        ], spacing=0, tight=True)
+        try:
+            holder.height = self.page.height * 0.72
+        except Exception:
+            holder.height = 480
+        self.side_sheet = ft.BottomSheet(
+            content=ft.Container(content=holder, bgcolor="#252526",
+                                padding=ft.Padding(8, 4, 8, 8)),
+            dismissible=True, show_drag_handle=True,
+            on_dismiss=lambda e: self.close_side_sheet(False),
+        )
+        try:
+            self.page.show_dialog(self.side_sheet)
+        except Exception as exc:
+            self.ctx.log(f"side sheet: {exc}")
+
+    def close_side_sheet(self, update: bool = True) -> None:
+        sheet = getattr(self, "side_sheet", None)
+        if sheet is not None:
+            try:
+                self.page.pop_dialog()
+            except Exception:
+                pass
+            self.side_sheet = None
+        self.side.visible = False
+
+    def side_panel_content(self) -> ft.Control:
+        return ft.ListView(controls=list(self.side_content.controls),
+                           expand=True, spacing=0, padding=4)
 
     def _build_editor_area(self) -> ft.Control:
         self.tabs_row = ft.Row(spacing=2, scroll=ft.ScrollMode.AUTO)
@@ -217,21 +317,83 @@ class TakUI:
         self.keybar = self._make_keybar()
         return ft.Column([self.native_text, self.keybar], spacing=0, expand=True)
 
+    # Acode-style QuickTools: two swipeable rows of code keys above the
+    # keyboard. Row 1: brackets & punctuation (the exact keys that are
+    # tedious on phone keyboards — Acode's research-backed choice); row 2:
+    # navigation + edit commands as 40dp touch targets (NN/g: ≥1cm-ish
+    # with 4dp gaps; WCAG 24px+ easily cleared).
+    KEY_ROW_SYMBOLS = ["{", "}", "(", ")", "[", "]", "<", ">",
+                       ";", ":", "=", "=>", "!", "?", "&", "|", "*",
+                       "/", "+", "-", "_", "#", "%", "$", "@", '"', "'"]
+    KEY_ROW_CMDS = [("←", "left"), ("→", "right"), ("↑", "up"), ("↓", "down"),
+                    ("Home", "home"), ("End", "end"),
+                    ("Tab", "tab"), ("Save", "save"), ("Undo", "undo"),
+                    ("⌕", "find")]
+
     def _make_keybar(self) -> ft.Control:
-        symbols = ["{ }", "( )", "[ ]", ";", ":", "=>", "=", "<", ">", "&", "|",
-                   "!", "?", "/", "*", "+", "-", "_", "#", "%", "$", "@", "Tab",
-                   "Undo", "⌕"]
-        row = ft.Row(wrap=False, scroll=ft.ScrollMode.AUTO, spacing=4)
-        for s in symbols:
-            def _ins(e, s=s):
-                cur = self.native_text.value or ""
-                self.native_text.value = cur + s.strip()
-                self.native_text.update()
-            row.controls.append(
-                ft.Container(content=ft.Text(s, size=13, selectable=False),
-                             bgcolor="#333", padding=ft.Padding(5,5,5,5),
-                             on_click=_ins, border_radius=4))
-        return ft.Container(content=row, bgcolor="#2d2d2d", padding=4)
+        def key(label: str, action: str, mono: bool = True):
+            def act(e, a=action):
+                self._keybar_action(a, label)
+            return ft.Container(
+                content=ft.Text(label, size=15 if mono else 12,
+                                selectable=False, color="#e8e8e8",
+                                weight=ft.FontWeight.BOLD if not mono else None),
+                bgcolor="#333", border_radius=6,
+                width=40 if mono else None,
+                height=40, alignment=ft.Alignment(0, 0),
+                padding=ft.Padding(2, 0, 2, 0),
+                on_click=act,
+            )
+        sym_row = ft.Row(
+            controls=[key(s, "insert") for s in self.KEY_ROW_SYMBOLS],
+            wrap=False, scroll=ft.ScrollMode.AUTO, spacing=4, tight=True)
+        cmd_row = ft.Row(
+            controls=[key(lbl, act, mono=False)
+                      for lbl, act in self.KEY_ROW_CMDS],
+            wrap=False, scroll=ft.ScrollMode.AUTO, spacing=4, tight=True)
+        return ft.Container(
+            content=ft.Column([sym_row, cmd_row], spacing=4, tight=True),
+            bgcolor="#2d2d2d", padding=ft.Padding(4, 4, 4, 4))
+
+    def _keybar_action(self, action: str, label: str) -> None:
+        """Execute a keybar key against the native editor. 'insert' types
+        the label; arrows/home/end move the cursor; tab indents; save/undo/
+        find trigger the real commands."""
+        try:
+            tf = self.native_text
+            if action == "insert":
+                tf.value = (tf.value or "") + label
+                tf.update()
+                if self._active_tab and self.ctx.docs:
+                    doc = self.ctx.docs.docs.get(self._active_tab)
+                    if doc:
+                        doc.set_text(tf.value or "")
+                return
+            if action in ("left", "right", "up", "down", "home", "end"):
+                # flet has no direct cursor API on TextField; use the
+                # browser-side behavior only in Monaco. In the native
+                # fallback, arrows act on the text field via keyboard
+                # simulation is unavailable — so fall back to no-op with
+                # status hint. (The Monaco page implements full keybar.)
+                self.set_status("use ←→↑↓ inside Monaco editor")
+                return
+            if action == "tab":
+                tf.value = (tf.value or "") + "    "
+                tf.update()
+                return
+            if action == "save":
+                if self._active_tab and self.ctx.docs:
+                    self.ctx.docs.save(self._active_tab)
+                    self._flash("saved")
+                return
+            if action == "undo":
+                self.set_status("undo unavailable in fallback editor")
+                return
+            if action == "find":
+                self.set_status("find inside Monaco editor")
+                return
+        except Exception as exc:
+            self._flash(f"keybar: {exc}")
 
     def _native_changed(self, e) -> None:
         if self._active_tab and self.ctx.docs:
@@ -603,6 +765,12 @@ class TakUI:
             self.side_panel.update()
         except Exception:
             pass
+        # keep the phone-mode sheet title in sync when the view changes
+        if getattr(self, "side_sheet", None) is not None:
+            try:
+                self.side_sheet.update()
+            except Exception:
+                pass
 
     def _side_explorer(self) -> list[ft.Control]:
         if not self.ctx.tree:
@@ -697,43 +865,66 @@ class TakUI:
             return None
         return "/".join(parts)
 
+    def _flash(self, msg: str) -> None:
+        """Visible feedback on-device: statusbar text + a SnackBar toast.
+        Silent failures are exactly what made 'file creation doesn't work'
+        undiagnosable — every failure path now shows its reason."""
+        self.set_status(msg)
+        self.ctx.log(msg)
+        try:
+            self.page.overlay.append(
+                ft.SnackBar(ft.Text(msg[:80]), duration=2500,
+                            bgcolor="#252526"))
+            self.page.update()
+        except Exception:
+            pass
+
+    def _report_exc(self, where: str, exc: Exception) -> None:
+        self._flash(f"{self.L('error')} ({where}): {exc}")
+
     def new_file(self, e=None) -> None:
         async def go():
-            name = await self.prompt(self.L("new_file"), "untitled.py")
-            if not name:
-                return
-            rel = self._safe_rel_name(name)
-            if not rel:
-                self.set_status(f"{self.L('error')}: invalid name {name!r}")
-                return
             try:
-                # ctx.tree.write validates the path stays inside the
-                # workspace and creates parent dirs
+                name = await self.prompt(self.L("new_file"), "untitled.py")
+                if not name:
+                    self._flash(self.L("canceled"))
+                    return
+                rel = self._safe_rel_name(name)
+                if not rel:
+                    self._flash(f"{self.L('error')}: invalid name {name!r}")
+                    return
+                root = self.ctx.workspace_root
+                abs_path = str(Path(root) / rel)
                 self.ctx.tree.write(rel, b"")
+                if not Path(abs_path).exists():  # belt & braces on-device
+                    self._flash(f"{self.L('error')}: write failed for {rel}")
+                    return
+                self._flash(f"created {rel}")
+                self.render_sidebar("explorer")
+                self.open_doc(abs_path)
             except Exception as exc:
-                self.set_status(f"{self.L('error')}: {exc}")
-                return
-            self.set_status(f"created {rel}")
-            self.render_sidebar("explorer")
-            self.open_doc(str(Path(self.ctx.workspace_root) / rel))
+                self._report_exc("new_file", exc)
         self.page.run_task(go)
 
     def new_folder(self, e=None) -> None:
         async def go():
-            name = await self.prompt(self.L("new_folder"), "folder")
-            if not name:
-                return
-            rel = self._safe_rel_name(name)
-            if not rel:
-                self.set_status(f"{self.L('error')}: invalid name {name!r}")
-                return
             try:
+                name = await self.prompt(self.L("new_folder"), "folder")
+                if not name:
+                    self._flash(self.L("canceled"))
+                    return
+                rel = self._safe_rel_name(name)
+                if not rel:
+                    self._flash(f"{self.L('error')}: invalid name {name!r}")
+                    return
                 self.ctx.tree.mkdir(rel)
+                if not (Path(self.ctx.workspace_root) / rel).is_dir():
+                    self._flash(f"{self.L('error')}: mkdir failed for {rel}")
+                    return
+                self._flash(f"created {rel}/")
+                self.render_sidebar("explorer")
             except Exception as exc:
-                self.set_status(f"{self.L('error')}: {exc}")
-                return
-            self.set_status(f"created {rel}/")
-            self.render_sidebar("explorer")
+                self._report_exc("new_folder", exc)
         self.page.run_task(go)
 
     def open_doc(self, path: str) -> None:

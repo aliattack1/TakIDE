@@ -93,6 +93,7 @@ S: Strings = {
     "yes": {"en": "Yes", "fa": "بله"},
     "no": {"en": "No", "fa": "خیر"},
     "error": {"en": "Error", "fa": "خطا"},
+    "canceled": {"en": "Canceled", "fa": "لغو شد"},
     "warning": {"en": "Warning", "fa": "هشدار"},
     "info": {"en": "Info", "fa": "اطلاعات"},
     "auto_save_on": {"en": "Auto-save on", "fa": "ذخیره خودکار روشن"},
