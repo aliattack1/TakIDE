@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TakIDE Editor</title>
+<link rel="stylesheet" data-name="vs/editor/editor.main" href="/vendor/vs/editor/editor.main.css">
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+    background:#1e1e1e; font-family: 'Segoe UI', Roboto, sans-serif; }
+  #tabs { display:flex; align-items:center; background:#252526; height:40px;
+    overflow-x:auto; scrollbar-width:none; flex:none; }
+  #tabs::-webkit-scrollbar { display:none; }
+  .tab { display:flex; align-items:center; gap:6px; padding:0 10px; height:40px;
+    color:#9d9d9d; font-size:12px; white-space:nowrap; border-right:1px solid #1e1e1e;
+    cursor:pointer; user-select:none; }
+  .tab.active { background:#1e1e1e; color:#fff; border-bottom:2px solid #007acc; }
+  .tab.dirty::after { content:"●"; color:#e2c08d; font-size:9px; }
+  .tab .x { padding:2px 4px; border-radius:3px; font-size:14px; }
+  .tab .x:active { background:#444; }
+  #keybar { display:flex; flex-wrap:wrap; background:#333333; border-top:1px solid #1e1e1e;
+    padding:4px 6px; gap:4px; flex:none; max-height:88px; overflow-y:auto; }
+  .kb { background:#3c3c3c; color:#ccc; border:1px solid #555; border-radius:4px;
+    padding:6px 10px; font-size:15px; font-family:Consolas, monospace; user-select:none; }
+  .kb:active { background:#094771; }
+  #monaco { width:100%; flex:1; min-height:120px; }
+  #status { display:flex; gap:14px; background:#007acc; color:#fff; font-size:12px;
+    padding:2px 10px; flex:none; }
+  #status .sp { flex:1; }
+  .sb { padding:1px 6px; border-radius:3px; }
+  .sb:active { background:#ffffff44; }
+  #toasts { position:fixed; left:0; right:0; bottom:120px; display:flex;
+    flex-direction:column; align-items:center; gap:6px; pointer-events:none; z-index:99; }
+  .toast { background:#2d2d2dee; color:#eee; padding:8px 16px; border-radius:6px;
+    font-size:13px; max-width:86%; }
+  .flex-col { display:flex; flex-direction:column; height:100%; }
+  #loading { position:absolute; inset:0; display:flex; align-items:center;
+    justify-content:center; color:#888; font-size:14px; background:#1e1e1e; z-index:5;}
+  #preview { display:none; position:absolute; inset:0; z-index:10; background:#fff;
+    overflow:auto; padding:16px; }
+  #preview.dark { background:#0d1117; color:#e6edf3; }
+  #previewClose { position:fixed; top:8px; right:8px; z-index:11; background:#333;
+    color:#fff; border:none; padding:8px 12px; border-radius:6px; font-size:13px; }
+  #previewWrap { position:relative; display:none; height:100%; }
+</style>
+</head>
+<body>
+<div class="flex-col">
+  <div id="tabs"></div>
+  <div style="position:relative; flex:1; min-height:0; display:flex;">
+    <div id="monaco"></div>
+    <div id="loading">loading editor…</div>
+    <div id="previewWrap">
+      <div id="preview" class="markdown-body"></div>
+      <button id="previewClose" onclick="closePreview()">✕ close preview</button>
+    </div>
+  </div>
+  <div id="keybar"></div>
+  <div id="status">
+    <span id="stLang">plaintext</span>
+    <span id="stPos">Ln 1, Col 1</span>
+    <span class="sp"></span>
+    <span id="stTheme" class="sb" onclick="toggleTheme()">theme</span>
+    <span id="stSave" class="sb" onclick="saveDoc()">save</span>
+    <span id="stRun" class="sb" onclick="runFile()">▶ run</span>
+    <span id="stMd" class="sb" onclick="togglePreview()" style="display:none">md preview</span>
+    <span id="stErr"></span>
+  </div>
+</div>
+<div id="toasts"></div>
+
+<script src="/vendor/vs/loader.js"></script>
+<script>
+"use strict";
+const TOKEN = "__API_TOKEN__";
+const API = {
+  async get(path) {
+    const r = await fetch(path, { headers: { "X-Tak-Token": TOKEN } });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+  async post(path, body) {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Tak-Token": TOKEN },
+      body: JSON.stringify(body || {}),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+};
+const KEYBAR_SETS = {
+  common: ["{","}","(",")","[","]",";",":","=>","=","<",">","&","|","!","?","/","*","+","-","_","#","%","$","@","^","~","`","\\"],
+  extra:  ["=","<",">","+","-","*","/","{","}","(",")","[","]",";","$","_","#","@","%","&","|","!",":","'",'"'],
+};
+let editors = {};      // path -> monaco editor
+let activePath = null;
+let monacoReady = false;
+let extBundle = { themes: [], grammars: [], snippets: [], keybindings: [] };
+let darkMode = true;
+
+function toast(msg, ms = 2200) {
+  const d = document.createElement("div");
+  d.className = "toast"; d.textContent = msg;
+  document.getElementById("toasts").appendChild(d);
+  setTimeout(() => d.remove(), ms);
+}
+
+async function loadDocs() {
+  const data = await API.get("/api/editor/state?token=" + encodeURIComponent(TOKEN));
+  renderTabs(data.docs, data.active);
+  applyThemeMeta(data.themeName, data.dark);
+  if (data.active) await openDoc(data.active);
+  else if (data.docs.length) await openDoc(data.docs[0].path);
+}
+
+async function openDoc(path) {
+  const meta = await API.get("/api/editor/doc?path=" + encodeURIComponent(path) +
+    "&token=" + encodeURIComponent(TOKEN));
+  activePath = path;
+  await ensureMonaco();
+  if (!editors[path]) {
+    const ed = monaco.editor.create(document.getElementById("monaco"), {
+      value: meta.content,
+      language: meta.language,
+      theme: darkMode ? "takide-dark" : "takide-light",
+      automaticLayout: true,
+      fontFamily: "JetBrains Mono, Consolas, monospace",
+      fontSize: meta.fontSize || 14,
+      minimap: { enabled: meta.minimap !== false },
+      wordWrap: meta.wordWrap ? "on" : "off",
+      tabSize: meta.tabSize || 4,
+      renderWhitespace: "selection",
+      scrollBeyondLastLine: false,
+      multiCursorModifier: "alt",
+      smoothScrolling: true,
+      mouseWheelZoom: true,
+      quickSuggestions: true,
+      suggestOnTriggerCharacters: true,
+      formatOnPaste: true,
+      bracketPairColorization: { enabled: true },
+      guides: { bracketPairs: true, indentation: true },
+      stickyScroll: { enabled: true },
+      occurrencesHighlight: "singleFile",
+      suggestSelection: "first",
+      linkedEditing: true,
+      autoClosingBrackets: "languageDefined",
+      folding: true,
+      showFolding: true,
+      unicodeHighlight: { ambiguousCharacters: false },
+      padding: { top: 8 },
+    });
+    editors[path] = ed;
+    ed.onDidChangeModelContent(() => contentChanged(path));
+    ed.onDidChangeCursorPosition(e => {
+      document.getElementById("stPos").textContent =
+        `Ln ${e.position.lineNumber}, Col ${e.position.column}`;
+    });
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveDoc());
+  } else {
+    editors[path].layout();
+  }
+  for (const [p, ed] of Object.entries(editors)) {
+    ed.getDomNode().style.display = p === path ? "" : "none";
+  }
+  document.getElementById("stLang").textContent = meta.language;
+  document.getElementById("stMd").style.display =
+    (meta.language === "markdown") ? "" : "none";
+  renderTabs(Object.keys(editors).map(p => ({
+    path: p, dirty: editors[p].getModel().isDirty?.() || false })), path);
+  refreshKeybar(meta.language);
+}
+
+function contentChanged(path) { markTabDirty(path); }
+
+function markTabDirty(path) {
+  const tab = document.querySelector(`.tab[data-path="${CSS.escape(path)}"]`);
+  if (tab) tab.classList.add("dirty");
+}
+
+async function saveDoc() {
+  if (!activePath) return;
+  const content = editors[activePath].getValue();
+  await API.post("/api/editor/save", { path: activePath, content });
+  const tab = document.querySelector(`.tab[data-path="${CSS.escape(activePath)}"]`);
+  if (tab) tab.classList.remove("dirty");
+  toast("saved " + activePath.split("/").pop());
+}
+
+async function closeTab(path, ev) {
+  ev && ev.stopPropagation();
+  await API.post("/api/editor/close", { path });
+  if (editors[path]) { editors[path].dispose(); delete editors[path]; }
+  if (activePath === path) {
+    const rest = Object.keys(editors);
+    if (rest.length) openDoc(rest[0]);
+    else { activePath = null; renderTabs([], null); }
+  } else renderTabs(Object.keys(editors), activePath);
+}
+
+function renderTabs(paths, active) {
+  const box = document.getElementById("tabs");
+  box.innerHTML = "";
+  for (const p of paths) {
+    const t = document.createElement("div");
+    t.className = "tab" + (p === active ? " active" : "");
+    t.dataset.path = p;
+    const icon = document.createElement("span");
+    icon.textContent = "≡";
+    icon.style.cssText = "opacity:.7";
+    const name = document.createElement("span");
+    name.textContent = p.split("/").pop();
+    const x = document.createElement("span");
+    x.className = "x"; x.textContent = "×";
+    x.onclick = (e) => closeTab(p, e);
+    t.append(icon, name, x);
+    t.onclick = () => openDoc(p);
+    box.appendChild(t);
+  }
+  if (active) box.scrollTop = 0;
+}
+
+function refreshKeybar(language) {
+  const bar = document.getElementById("keybar");
+  const set = KEYBAR_SETS.common;
+  bar.innerHTML = "";
+  for (const sym of set) {
+    const b = document.createElement("div");
+    b.className = "kb"; b.textContent = sym;
+    b.onclick = () => insertAtCursor(sym);
+    bar.appendChild(b);
+  }
+  const ed = activePath && editors[activePath];
+  if (ed) {
+    const undo = document.createElement("div");
+    undo.className = "kb"; undo.textContent = "↶";
+    undo.onclick = () => ed.trigger("keybar", "undo", null);
+    const redo = document.createElement("div");
+    redo.className = "kb"; redo.textContent = "↷";
+    redo.onclick = () => ed.trigger("keybar", "redo", null);
+    const find = document.createElement("div");
+    find.className = "kb"; find.textContent = "🔍";
+    find.onclick = () => ed.getAction("actions.find").run();
+    const palette = document.createElement("div");
+    palette.className = "kb"; palette.textContent = "≡☰";
+    palette.onclick = () => ed.getAction("editor.action.quickCommand").run();
+    const escb = document.createElement("div");
+    escb.className = "kb"; escb.textContent = "Esc";
+    escb.onclick = () => ed.focus();
+    bar.append(undo, redo, find, palette, escb);
+  }
+}
+
+function insertAtCursor(text) {
+  const ed = activePath && editors[activePath];
+  if (!ed) return;
+  ed.executeEdits("keybar", [{
+    range: ed.getSelection(),
+    text,
+    forceMoveMarkers: true,
+  }]);
+  ed.focus();
+}
+
+async function runFile() {
+  if (!activePath) return;
+  await API.post("/api/editor/run", { path: activePath });
+  toast("run requested — see Output panel");
+}
+
+async function toggleTheme() {
+  darkMode = !darkMode;
+  applyThemeMeta(extThemeName, darkMode);
+}
+let extThemeName = null;
+
+function applyThemeMeta(themeName, dark) {
+  darkMode = dark !== false;
+  extThemeName = themeName || null;
+  const want = darkMode ? "takide-dark" : "takide-light";
+  if (monacoReady) monaco.editor.setTheme(want);
+  const pv = document.getElementById("preview");
+  if (pv) pv.className = darkMode ? "dark" : "";
+  document.getElementById("stTheme").textContent = themeName || (darkMode ? "dark" : "light");
+}
+
+function applyExtensionTheme(themeJson) {
+  if (!themeJson) return;
+  const colors = themeJson.colors || {};
+  const rules = [];
+  for (const [k, v] of Object.entries(colors)) {
+    if (!k.startsWith("editor.") || !v) continue;
+    rules.push({ token: k.replace("editor.", "").replace(".", "-"), foreground: v.slice(1) });
+  }
+  try {
+    monaco.editor.defineTheme(extThemeName || "takide-ext", {
+      base: darkMode ? "vs-dark" : "vs",
+      inherit: true,
+      rules,
+      colors,
+    });
+    monaco.editor.setTheme(extThemeName || "takide-ext");
+  } catch (e) { console.warn("theme apply failed", e); }
+}
+
+async function ensureMonaco() {
+  if (monacoReady) return;
+  return new Promise((resolve) => {
+    require.config({ paths: { vs: "/vendor/vs" } });
+    require(["vs/editor/editor.main"], async function () {
+      monaco.editor.defineTheme("takide-dark", {
+        base: "vs-dark", inherit: true,
+        rules: [
+          { token: "comment", foreground: "6a9955", fontStyle: "italic" },
+          { token: "string", foreground: "ce9178" },
+          { token: "keyword", foreground: "569cd6" },
+          { token: "number", foreground: "b5cea8" },
+        ],
+        colors: {
+          "editor.background": "#1e1e1e",
+          "editor.lineHighlightBackground": "#2a2a2a",
+          "editorLineNumber.foreground": "#858585",
+          "editorGutter.background": "#1e1e1e",
+        },
+      });
+      monaco.editor.defineTheme("takide-light", {
+        base: "vs", inherit: true, rules: [], colors: {},
+      });
+      monacoReady = true;
+      document.getElementById("loading").remove();
+      await loadExtensions();
+      resolve();
+    });
+  });
+}
+
+async function loadExtensions() {
+  try {
+    extBundle = await API.get("/api/extensions/bundle?token=" + encodeURIComponent(TOKEN));
+  } catch (e) { console.warn("extensions bundle failed", e); return; }
+  // register grammars: use monaco's tokenizer registration
+  for (const g of extBundle.grammars || []) {
+    try {
+      const res = await fetch("/api/extensions/asset?path=" + encodeURIComponent(g.path) +
+        "&token=" + encodeURIComponent(TOKEN));
+      const grammar = await res.json();
+      if (grammar.scopeName && grammar.patterns) {
+        // basic textmate -> monaco monaco language registration
+        monaco.languages.register({ id: g.language || grammar.scopeName });
+        monaco.languages.setMonarchTokensProvider(g.language || grammar.scopeName,
+          tmToMonarch(grammar));
+      }
+    } catch (e) { console.warn("grammar failed", g.language, e); }
+  }
+  // snippets -> completion provider
+  for (const sn of extBundle.snippets || []) {
+    try {
+      const items = sn.items || {};
+      monaco.languages.registerCompletionItemProvider(sn.language || "*", {
+        provideCompletionItems: (model, position) => {
+          const linePrefix = model.getValueInRange({
+            startLineNumber: position.lineNumber, startColumn: 1,
+            endLineNumber: position.lineNumber, endColumn: position.column,
+          });
+          const word = (linePrefix.match(/[A-Za-z_][A-Za-z0-9_]*$/) || [""])[0];
+          const suggestions = [];
+          for (const [label, body] of Object.entries(items)) {
+            if (word && !label.toLowerCase().startsWith(word.toLowerCase())) continue;
+            suggestions.push({
+              label,
+              kind: monaco.languages.CompletionItemKind.Snippet,
+              insertText: Array.isArray(body.body) ? body.body.join("\n") : (body.body || ""),
+              detail: "snippet",
+            });
+          }
+          return { suggestions };
+        },
+      });
+    } catch (e) { console.warn("snippets failed", sn.language, e); }
+  }
+}
+
+function tmToMonarch(tm) {
+  // simplified TextMate -> Monarch conversion covering common tokens
+  const rules = [];
+  const scopeToTok = (scope) => {
+    const s = scope || "";
+    if (s.includes("comment")) return "comment";
+    if (s.includes("string")) return "string";
+    if (s.includes("constant.numeric")) return "number";
+    if (s.includes("keyword")) return "keyword";
+    if (s.includes("entity.name.function")) return "type.identifier";
+    if (s.includes("support.function")) return "type";
+    if (s.includes("variable")) return "variable";
+    return null;
+  };
+  for (const p of tm.patterns || []) {
+    if (p.match) {
+      const tok = scopeToTok(p.name);
+      if (tok) rules.push({ regex: p.match, token: tok });
+    } else if (p.begin && p.end) {
+      const tok = scopeToTok(p.name || p.contentName);
+      if (tok) rules.push([p.begin, tok, p.end]);
+    }
+  }
+  if (!rules.length) rules.push({ regex: /\w+/, token: "identifier" });
+  return { tokenizer: { root: rules } };
+}
+
+async function togglePreview() {
+  const wrap = document.getElementById("previewWrap");
+  if (wrap.style.display === "block") { closePreview(); return; }
+  if (!activePath) return;
+  const md = editors[activePath].getValue();
+  const data = await API.post("/api/markdown/render", { markdown: md });
+  const pv = document.getElementById("preview");
+  pv.className = darkMode ? "dark" : "";
+  pv.innerHTML = data.html;
+  for (const img of pv.querySelectorAll("img")) {
+    if (img.getAttribute("src")?.startsWith("relative:")) {
+      img.src = "/api/editor/raw?path=" +
+        encodeURIComponent(img.getAttribute("src").replace("relative:", "")) +
+        "&token=" + encodeURIComponent(TOKEN);
+    }
+  }
+  wrap.style.display = "block";
+}
+
+function closePreview() {
+  document.getElementById("previewWrap").style.display = "none";
+}
+
+// server -> page events (theme change, output streaming into toasts)
+async function pollEvents() {
+  while (true) {
+    try {
+      const evs = await API.get("/events?token=" + encodeURIComponent(TOKEN));
+      for (const ev of evs || []) handleEvent(ev);
+    } catch (e) { await new Promise(r => setTimeout(r, 1500)); }
+  }
+}
+function handleEvent(ev) {
+  if (ev.type === "theme") applyThemeMeta(ev.name, ev.dark);
+  else if (ev.type === "doc.reload") openDoc(ev.path).catch(console.warn);
+  else if (ev.type === "save.request") saveDoc();
+  else if (ev.type === "toast") toast(ev.message);
+}
+
+// load marked/purify only when preview is first used (lazy)
+function lazyPreviewDeps() {
+  return new Promise((resolve) => {
+    if (window.marked) return resolve();
+    const s1 = document.createElement("script");
+    s1.src = "/vendor/md/marked.js"; s1.onload = () => {
+      const s2 = document.createElement("script");
+      s2.src = "/vendor/md/purify.js";
+      s2.onload = () => resolve();
+      document.body.appendChild(s2);
+    };
+    document.body.appendChild(s1);
+  });
+}
+(async () => { await lazyPreviewDeps(); })();
+
+loadDocs().catch(e => {
+  document.getElementById("loading").textContent = "failed: " + e.message;
+});
+pollEvents();
+</script>
+</body>
+</html>

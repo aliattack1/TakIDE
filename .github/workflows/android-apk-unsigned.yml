@@ -1,0 +1,66 @@
+# Same safety net as TAKVPS: unsigned APK build that does NOT need any
+# secrets — lets the workflow run green on forks and PRs, while the signed
+# workflow only runs with the keystore secrets present.
+name: Build Android APK (Unsigned fallback)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-unsigned:
+    # skip when the keystore secrets exist (the signed workflow handles it)
+    if: ${{ !env.KEYSTORE_BASE64 }}
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Flet CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install flet flet-cli
+
+      - name: Pre-fetch serious_python
+        run: flet build apk --verbose --yes || true
+
+      - name: Patch serious_python mobilePyPiUrl
+        run: |
+          set -e
+          file=$(find "$HOME/.pub-cache" -path "*serious_python-*/bin/package_command.dart" | head -1)
+          if [ -z "$file" ]; then
+            echo "ERROR: serious_python source not found in pub cache"
+            exit 1
+          fi
+          sed -i 's|const mobilePyPiUrl = "https://pypi.flet.dev";|const mobilePyPiUrl = "https://pypi.flet.dev/";|' "$file"
+          grep -n mobilePyPiUrl "$file"
+
+      - name: Build unsigned APK
+        run: |
+          flet build apk --verbose --yes \
+            --build-number ${{ github.run_number }} \
+            --flutter-build-args=--android-skip-build-dependency-validation
+
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: takide-unsigned-apk
+          path: |
+            build/flutter/build/app/outputs/apk/release/*.apk
+            build/apk/*.apk
+          if-no-files-found: error
+          retention-days: 14

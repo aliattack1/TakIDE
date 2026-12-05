@@ -1,0 +1,45 @@
+# Runs pytest on every push and PR (mirrors TAKVPS tests.yml).
+# The Flet UI isn't tested here — everything testable headless is (the
+# HTTP API, databases, data tools, git, myket URIs, termux protocol).
+name: Tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install flet==1.1.4 dulwich markdown pygments paramiko requests
+          pip install pytest
+
+      - name: Syntax-check every Python file
+        run: |
+          find . -name "*.py" -not -path "./build/*" -not -path "./.github/*" \
+            -exec python -m py_compile {} \;
+
+      - name: Run pytest
+        run: |
+          python -m pytest tests/ -v --tb=short

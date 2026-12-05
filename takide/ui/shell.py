@@ -1,0 +1,1447 @@
+"""TakIDE Flet UI shell.
+
+Layout (VSCode-like, touch-first):
+┌──────────────────────────────────────────────────────┐
+│ activity bar (bottom on phones, side ≥ 900px)        │
+├───────┬──────────────────────────────┬───────────────┤
+│ side- │ editor tabs (Monaco page via  │ (panel below) │
+│ bar   │ in-app webview; native fallback)             │
+├───────┴──────────────────────────────┴───────────────┤
+│ bottom panel: terminal / output / run                 │
+│ status bar                                             │
+└──────────────────────────────────────────────────────┘
+
+The Monaco surface opens full-screen via UrlLauncher(IN_APP_WEB_VIEW) —
+the editor page (served by our loopback HTTP server) is self-contained with
+its own tab strip and symbol keyboard bar, so it behaves like a real editor
+view on Android. The Flet side keeps the project tree, git panel, extension
+market, runtimes manager, remote SSH panel, terminal and output.
+"""
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import flet as ft
+
+from ..core.events import (
+    EV_DOC_SAVED, EV_EXT_INSTALLED, EV_GIT_STATE, EV_LOG_LINE, EV_RUN_FINISHED,
+    EV_RUNTIME_INSTALLING, EV_RUNTIME_READY, EV_STATUS, EV_TERMUX_STATE, bus,
+)
+from ..core.i18n import tr
+from ..core.platform import default_workspace_root, human_size, is_android
+from ..integrations.git import GitRepo
+from ..integrations.termux import TermuxBridge
+from ..workspace.languages import lang_info
+from ..app_context import AppContext
+
+SIDEBAR_WIDE = 260
+
+
+class TakUI:
+    def __init__(self, ctx: AppContext):
+        self.ctx = ctx
+        self.L = lambda key, **fmt: tr(key, self.ctx.lang(), **fmt)
+        self.side_view = "explorer"
+        self.bottom_view = "terminal"
+        self.bottom_open = True
+        self._open_tabs: list[str] = []
+        self._active_tab: str = ""
+        self._terminal_lines: list[str] = []
+
+    # ================================================================= main
+    def build(self) -> ft.Control:
+        self.status_text = ft.Text("", size=12, color="#007acc",
+                                   no_wrap=False)
+        self.termux_badge = ft.Text("", size=11)
+        self.branch_badge = ft.Text("∅", size=11)
+        self.body = ft.Row(expand=True, spacing=0)
+        self.side = self._build_sidebar()
+        self.editor_area = self._build_editor_area()
+        self.body.controls = [self.side, self.editor_area]
+        self.bottom = self._build_bottom_panel()
+        self.statusbar = ft.Container(
+            content=ft.Row([
+                ft.IconButton(ft.Icons.FOLDER_OPEN, icon_size=16,
+                              tooltip=self.L("open_workspace"),
+                              on_click=self.pick_workspace),
+                ft.IconButton(ft.Icons.PLAY_ARROW, icon_size=16,
+                              tooltip=self.L("run_file"),
+                              on_click=lambda e: self.run_active()),
+                self.branch_badge,
+                ft.IconButton(ft.Icons.DATA_OBJECT, icon_size=16,
+                              tooltip=self.L("activity_data"),
+                              on_click=lambda e: self.render_sidebar("data")),
+                ft.IconButton(ft.Icons.DNS_OUTLINED, icon_size=16,
+                              tooltip=self.L("activity_server"),
+                              on_click=lambda e: self.render_sidebar("server")),
+                ft.Container(expand=True, content=self.status_text),
+                ft.IconButton(ft.Icons.STOREFRONT, icon_size=16,
+                              tooltip=self.L("activity_myket"),
+                              on_click=lambda e: self.render_sidebar("myket")),
+                self.termux_badge,
+                ft.IconButton(ft.Icons.SETTINGS, icon_size=16,
+                              on_click=lambda e: self.open_settings()),
+            ], spacing=4, tight=True),
+            bgcolor="#007acc22", padding=ft.Padding(left=4, top=0, right=4, bottom=0),
+            height=34,
+        )
+        return ft.Column([
+            self.body,                     # activity+sidebar+editor
+            self.bottom,                   # terminal/output panel
+            self.statusbar,
+        ], spacing=0, expand=True)
+
+    # ================================================================ pieces
+    def _build_sidebar(self) -> ft.Control:
+        self.side_content = ft.ListView(expand=True, spacing=0, padding=4)
+        self.side_header = ft.Text(self.L("activity_explorer"),
+                                  size=11, color="#9d9d9d")
+        self.side_panel = ft.Container(
+            width=SIDEBAR_WIDE if not self._phone() else None,
+            expand=self._phone(),
+            content=ft.Column([
+                self.side_header,
+                ft.Divider(height=1),
+                self.side_content,
+            ], spacing=2, expand=True),
+            bgcolor="#252526", padding=6,
+        )
+        return self.side_panel
+
+    def _build_editor_area(self) -> ft.Control:
+        self.tabs_row = ft.Row(spacing=2, scroll=ft.ScrollMode.AUTO)
+        self.editor_host = ft.Stack([
+            ft.Container(bgcolor="#1e1e1e", expand=True),
+        ], expand=True)
+        self.native_editor = self._make_native_editor()
+        self.editor_container = ft.Container(
+            content=self.native_editor, expand=True, bgcolor="#1e1e1e")
+        self.placeholder = self._make_placeholder()
+        self.editor_stack = ft.Stack([self.placeholder], expand=True)
+        return ft.Column([
+            ft.Container(content=self.tabs_row, height=38, bgcolor="#252526"),
+            ft.Stack([
+                self.editor_stack,
+            ], expand=True),
+        ], spacing=0, expand=True)
+
+    def _make_placeholder(self) -> ft.Control:
+        return ft.Container(
+            content=ft.Column([
+                ft.Icon(ft.Icons.CODE, size=44, color="#555"),
+                ft.Text(self.L("empty_side"), color="#777"),
+                ft.FilledButton(self.L("open_editor_full"),
+                                  icon=ft.Icons.OPEN_IN_NEW,
+                                  on_click=self.open_monaco),
+                ft.OutlinedButton(self.L("open_workspace"),
+                                  on_click=self.pick_workspace),
+                ft.OutlinedButton(self.L("new_project"),
+                                  on_click=self.new_project),
+            ], alignment=ft.MainAxisAlignment.CENTER, spacing=10),
+            alignment=ft.Alignment(0, 0), expand=True, bgcolor="#1e1e1e")
+
+    def _make_native_editor(self) -> ft.Control:
+        """Flet-native fallback editor with symbol keybar and line numbers."""
+        self.native_text = ft.TextField(
+            multiline=True, expand=True, min_lines=8,
+            text_style=ft.TextStyle(font_family="monospace",
+                                     size=self.ctx.settings.get("font_size", 14)),
+            border=ft.Border(),
+            content_padding=ft.Padding(8,8,8,8),
+            bgcolor=ft.Colors.TRANSPARENT,
+            on_change=self._native_changed,
+        )
+        self.keybar = self._make_keybar()
+        return ft.Column([self.native_text, self.keybar], spacing=0, expand=True)
+
+    def _make_keybar(self) -> ft.Control:
+        symbols = ["{ }", "( )", "[ ]", ";", ":", "=>", "=", "<", ">", "&", "|",
+                   "!", "?", "/", "*", "+", "-", "_", "#", "%", "$", "@", "Tab",
+                   "Undo", "⌕"]
+        row = ft.Row(wrap=False, scroll=ft.ScrollMode.AUTO, spacing=4)
+        for s in symbols:
+            def _ins(e, s=s):
+                cur = self.native_text.value or ""
+                self.native_text.value = cur + s.strip()
+                self.native_text.update()
+            row.controls.append(
+                ft.Container(content=ft.Text(s, size=13, selectable=False),
+                             bgcolor="#333", padding=ft.Padding(5,5,5,5),
+                             on_click=_ins, border_radius=4))
+        return ft.Container(content=row, bgcolor="#2d2d2d", padding=4)
+
+    def _native_changed(self, e) -> None:
+        if self._active_tab and self.ctx.docs:
+            doc = self.ctx.docs.docs.get(self._active_tab)
+            if doc:
+                doc.set_text(self.native_text.value or "")
+
+    def _build_bottom_panel(self) -> ft.Control:
+        self.terminal_view = ft.ListView(expand=True, spacing=2, padding=8,
+                                         auto_scroll=True)
+        self.output_view = ft.ListView(expand=True, spacing=2, padding=8,
+                                       auto_scroll=True)
+        self.term_input = ft.TextField(
+            hint_text="python manage.py runserver…",
+            dense=True, on_submit=self.term_submit, expand=True)
+        self.bottom_tabs = ft.Tabs(
+            length=2,
+            selected_index=0,
+            expand=True,
+            content=ft.Column(controls=[
+                ft.TabBar(tabs=[
+                    ft.Tab(label=self.L("terminal")),
+                    ft.Tab(label=self.L("output")),
+                ]),
+                ft.TabBarView(controls=[
+                    ft.Column([ft.Row([
+                        self.term_input,
+                        ft.IconButton(ft.Icons.TERMINAL,
+                                      on_click=self.launch_termux),
+                    ]), self.terminal_view], expand=True, spacing=4),
+                    ft.Container(content=self.output_view,
+                                 expand=True, bgcolor="#1a1a1a"),
+                ]),
+            ]),
+        )
+        return ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.TextButton(self.L("terminal"), on_click=lambda e: self.show_bottom("terminal")),
+                    ft.TextButton(self.L("output"), on_click=lambda e: self.show_bottom("output")),
+                    ft.Container(expand=True),
+                    ft.IconButton(ft.Icons.KEYBOARD_ARROW_DOWN, on_click=self.toggle_bottom),
+                ], spacing=2, height=34),
+                self.bottom_tabs,
+            ], spacing=0),
+            height=240, bgcolor="#181818",
+        )
+
+    def show_bottom(self, view: str) -> None:
+        self.bottom_tabs.selected_index = 0 if view == "terminal" else 1
+        try:
+            self.bottom_tabs.update()
+        except Exception:
+            pass
+
+    def toggle_bottom(self, e=None) -> None:
+        self.bottom.height = 36 if self.bottom.height and self.bottom.height > 60 else 240
+        try:
+            self.bottom.update()
+        except Exception:
+            pass
+
+    # ============================================================ lifecycle
+    def on_mount(self, page: ft.Page) -> None:
+        self.page = page
+        page.title = "TakIDE"
+        page.theme_mode = (ft.ThemeMode.DARK if
+                           self.ctx.settings.get("theme_mode", "dark") != "light"
+                           else ft.ThemeMode.LIGHT)
+        page.rtl = self.ctx.lang() == "fa"
+        for topic, handler in (
+            (EV_STATUS, self._ev_status),
+            (EV_LOG_LINE, self._ev_log),
+            (EV_GIT_STATE, self._ev_git),
+            (EV_TERMUX_STATE, self._ev_termux),
+            (EV_RUNTIME_INSTALLING, self._ev_rt_installing),
+            (EV_RUNTIME_READY, self._ev_rt_ready),
+            (EV_EXT_INSTALLED, self._ev_ext),
+            (EV_RUN_FINISHED, self._ev_run_fin),
+        ):
+            bus.subscribe(topic, handler)
+        self._refresh_termux_badge()
+        self.render_sidebar("explorer")
+        # autosave loop
+        page.run_task(self._autosave_loop)
+        # open last workspace
+        last = self.ctx.settings.get("recent_workspaces", [])
+        if last and Path(last[0]).is_dir():
+            self.ctx.open_workspace(last[0])
+            self.render_sidebar("explorer")
+
+    async def _autosave_loop(self) -> None:
+        mins = float(self.ctx.settings.get("auto_save_minutes", 2))
+        while True:
+            await asyncio.sleep(max(mins * 60, 15))
+            if self.ctx.docs:
+                saved = self.ctx.docs.autosave_tick(mins * 60 * 0.8)
+                if saved:
+                    self.set_status(f"auto-saved {len(saved)}")
+
+    # ================================================================= events
+    def _ev_status(self, p: dict) -> None:
+        self.set_status(p.get("message", ""))
+
+    def _ev_log(self, p: dict) -> None:
+        line = p.get("line", "")
+        self._terminal_lines.append(line)
+        self._append_list(self.terminal_view, line)
+        self._append_list(self.output_view, line)
+
+    def _ev_git(self, p: dict) -> None:
+        state = p.get("state") or {}
+        if state.get("branch"):
+            self.branch_badge.value = f"⑂ {state['branch']}"
+            try:
+                self.branch_badge.update()
+            except Exception:
+                pass
+
+    def _ev_termux(self, p: dict) -> None:
+        self._refresh_termux_badge()
+
+    def _ev_rt_installing(self, p: dict) -> None:
+        self.set_status(self.L("runtime_installing", name=p.get("name", "")))
+
+    def _ev_rt_ready(self, p: dict) -> None:
+        self.set_status(self.L("runtime_ready",
+                               name=p.get("runtime", ""),
+                               version=p.get("version", "")))
+        self.render_sidebar("runtimes")
+
+    def _ev_ext(self, p: dict) -> None:
+        self.set_status(f"{p.get('ext')} {p.get('version','')} " +
+                        self.L("installed"))
+
+    def _ev_run_fin(self, p: dict) -> None:
+        self.set_status(f"exit {p.get('code')}")
+
+    def _append_list(self, view: ft.ListView, text: str) -> None:
+        try:
+            view.controls.append(ft.Text(text, size=12, selectable=True,
+                                         color="#c9c9c9",
+                                         font_family="monospace"))
+            if len(view.controls) > 800:
+                del view.controls[:-800]
+            view.update()
+        except Exception:
+            pass
+
+    def set_status(self, msg: str) -> None:
+        self.status_text.value = msg
+        try:
+            self.status_text.update()
+        except Exception:
+            pass
+
+    def _refresh_termux_badge(self) -> None:
+        d = self.ctx.termux.describe()
+        self.termux_badge.value = "T✔" if d["available"] else "T—"
+        self.termux_badge.color = "#7bc74d" if d["available"] else "#666"
+        try:
+            self.termux_badge.update()
+        except Exception:
+            pass
+
+    # ================================================================ actions
+    def _phone(self) -> bool:
+        try:
+            return self.page.width < 700
+        except Exception:
+            return True
+
+    def open_monaco(self, e=None) -> None:
+        """Launch the full-screen Monaco editing surface (in-app web view)."""
+        async def go():
+            url = f"http://127.0.0.1:{self.ctx.port}/pages/editor.html"
+            await self.ctx.url_launcher.launch_url(
+                url, mode=ft.LaunchMode.IN_APP_WEB_VIEW,
+                web_view_configuration=ft.WebViewConfiguration(
+                    enable_javascript=True, enable_dom_storage=True))
+        self.page.run_task(go)
+        self.set_status(self.L("open_editor_full"))
+
+    def pick_workspace(self, e=None) -> None:
+        async def go():
+            p = await self.ctx.pick_directory()
+            if p:
+                self.ctx.open_workspace(p)
+                self.render_sidebar("explorer")
+        self.page.run_task(go)
+
+    def new_project(self, e=None) -> None:
+        async def go():
+            name = await self.prompt(self.L("new_project"), "hello-world")
+            if not name:
+                return
+            root = Path(default_workspace_root()) / name
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "main.py").write_text(
+                'print("hello from TakIDE")\n', "utf-8")
+            (root / "README.md").write_text(
+                f"# {name}\n\nCreated with TakIDE on Android.\n", "utf-8")
+            self.ctx.open_workspace(str(root))
+            self.render_sidebar("explorer")
+        self.page.run_task(go)
+
+    def run_active(self, e=None) -> None:
+        if not self._active_tab:
+            self.set_status(self.L("error") + ": no file")
+            return
+        path = self._active_tab
+        def worker():
+            res = self.ctx.run_file(path)
+            if res.get("needs_install"):
+                self._maybe_install(res["needs_install"], res.get("prompt", ""))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _maybe_install(self, rid: str, prompt: str) -> None:
+        async def go():
+            ok = await self.confirm(prompt, self.L("install"))
+            if ok:
+                def worker():
+                    self.ctx.install_runtime(rid)
+                threading.Thread(target=worker, daemon=True).start()
+        self.page.run_task(go)
+
+    # ============================================================= terminal
+    def term_submit(self, e) -> None:
+        cmd = (e.control.value or "").strip()
+        if not cmd:
+            return
+        e.control.value = ""
+        try:
+            e.control.update()
+        except Exception:
+            pass
+        self.ctx.log(f"$ {cmd}")
+        def worker():
+            if self.ctx.termux.available and self.ctx.termux.is_agent_up():
+                out = self.ctx.termux.exec_shell(
+                    cmd, cwd=self.ctx.workspace_root,
+                    line_cb=lambda ln: self.ctx.log(ln))
+                if out is None:
+                    self.ctx.log("termux agent unreachable; run local")
+                else:
+                    return
+            import subprocess
+            try:
+                cp = subprocess.run(cmd, shell=True, cwd=self.ctx.workspace_root,
+                                   capture_output=True, text=True, timeout=120)
+                for ln in ((cp.stdout or "") + (cp.stderr or "")).splitlines():
+                    self.ctx.log(ln)
+            except Exception as exc:
+                self.ctx.log(str(exc))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def launch_termux(self, e=None) -> None:
+        """Start the bridge agent inside Termux (RUN_COMMAND intent)."""
+        def worker():
+            ok = self.ctx.termux.start_agent_via_intent()
+            self.ctx.log("termux agent: " + ("starting" if ok else
+                         "not available (install Termux + Termux:Tasker)"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ============================================================== dialogs
+    async def prompt(self, title: str, default: str = "") -> Optional[str]:
+        out: dict = {}
+        field = ft.TextField(value=default, autofocus=True)
+
+        async def done(e=None):
+            out["value"] = field.value
+            self.page.pop_dialog()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(title), content=field,
+            actions=[ft.TextButton(self.L("ok"), on_click=done),
+                      ft.TextButton(self.L("cancel"),
+                                    on_click=lambda e: self.page.pop_dialog())])
+        self.page.show_dialog(dlg)
+        for _ in range(600):  # wait up to 60 s
+            await asyncio.sleep(0.1)
+            if "value" in out:
+                return out["value"]
+        return None
+
+    async def confirm(self, text: str, ok_text: str = "OK") -> bool:
+        out: dict = {}
+
+        async def done(e=None):
+            out["ok"] = True
+            self.page.pop_dialog()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(text),
+            actions=[ft.TextButton(ok_text, on_click=done),
+                     ft.TextButton(self.L("cancel"),
+                                   on_click=lambda e: self.page.pop_dialog())])
+        self.page.show_dialog(dlg)
+        for _ in range(600):
+            await asyncio.sleep(0.1)
+            if "ok" in out:
+                return True
+        return False
+
+    # =============================================================== sidebar
+    def render_sidebar(self, view: str) -> None:
+        self.side_view = view
+        self.side_header.value = self.L({
+            "explorer": "activity_explorer",
+            "git": "activity_git",
+            "remote": "activity_remote",
+            "extensions": "activity_extensions",
+            "runtimes": "activity_run",
+            "search": "activity_search",
+            "data": "activity_data",
+            "server": "activity_server",
+            "myket": "activity_myket",
+        }.get(view, "activity_explorer"))
+        self.side_content.controls.clear()
+        builder = {
+            "explorer": self._side_explorer,
+            "git": self._side_git,
+            "remote": self._side_remote,
+            "extensions": self._side_extensions,
+            "runtimes": self._side_runtimes,
+            "search": self._side_search,
+            "data": self._side_data,
+            "server": self._side_server,
+            "myket": self._side_myket,
+        }[view]
+        self.side_content.controls.extend(builder())
+        try:
+            self.side_panel.update()
+        except Exception:
+            pass
+
+    def _side_explorer(self) -> list[ft.Control]:
+        if not self.ctx.tree:
+            return [ft.Text(self.L("empty_side"), color="#777", size=12)]
+        controls = [
+            ft.Row([
+                ft.IconButton(ft.Icons.REFRESH, icon_size=16,
+                              on_click=lambda e: self.render_sidebar("explorer")),
+                ft.IconButton(ft.Icons.CREATE_NEW_FOLDER_OUTLINED, icon_size=16,
+                              on_click=self.new_folder),
+                ft.IconButton(ft.Icons.NOTE_ADD_OUTLINED, icon_size=16,
+                              on_click=self.new_file),
+            ], spacing=0, height=32),
+        ]
+        root = self.ctx.workspace_root or ""
+        controls.append(ft.Text(Path(root).name, size=12, color="#bbb",
+                                weight=ft.FontWeight.BOLD))
+        tree_view = ft.ListView(expand=True, spacing=0, padding=0)
+        self._fill_tree(tree_view, root, depth=0)
+        controls.append(tree_view)
+        return controls
+
+    def _fill_tree(self, view: ft.ListView, path: str, depth: int) -> None:
+        try:
+            entries = self.ctx.tree.listdir(path)
+        except Exception:
+            return
+        for ent in entries:
+            indent = "  " * depth
+            row = ft.Row([
+                ft.Text(indent, size=12, selectable=False),
+                ft.Text(ent.icon if ent.is_dir else
+                        lang_info(ent.path).get("icon", "≡"),
+                        size=12, color=lang_info(ent.path).get("color", "#bbb")
+                        if not ent.is_dir else "#e5c07b"),
+                ft.Text(ent.name, size=13, color="#ddd", expand=True,
+                        no_wrap=True),
+            ], spacing=2, tight=True)
+            if ent.is_dir:
+                expanded = {"open": False}
+
+                def toggle(e, p=ent.path, box=expanded):
+                    box["open"] = not box["open"]
+                    self.render_sidebar("explorer")  # simple full refresh
+                row.on_click = toggle
+                if self._expanded_dirs and ent.path in self._expanded_dirs:
+                    self._fill_tree(view, ent.path, depth + 1)
+            else:
+                def op(e, p=ent.path):
+                    self.open_doc(p)
+                row.on_click = op
+            view.controls.append(
+                ft.Container(content=row, on_hover=None,
+                             ink=True, padding=ft.Padding(1,1,1,1)))
+        try:
+            view.update()
+        except Exception:
+            pass
+
+    _expanded_dirs: set = set()
+
+    def new_file(self, e=None) -> None:
+        async def go():
+            name = await self.prompt(self.L("new_file"), "untitled.py")
+            if not name:
+                return
+            root = self.ctx.workspace_root
+            p = Path(root) / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("", "utf-8")
+            self.render_sidebar("explorer")
+            self.open_doc(str(p))
+        self.page.run_task(go)
+
+    def new_folder(self, e=None) -> None:
+        async def go():
+            name = await self.prompt(self.L("new_folder"), "folder")
+            if name:
+                (Path(self.ctx.workspace_root) / name).mkdir(
+                    parents=True, exist_ok=True)
+                self.render_sidebar("explorer")
+        self.page.run_task(go)
+
+    def open_doc(self, path: str) -> None:
+        """Open in native fallback view + remember as active tab."""
+        if not self.ctx.docs:
+            return
+        doc = self.ctx.docs.open(path)
+        self._active_tab = path
+        if path not in self._open_tabs:
+            self._open_tabs.append(path)
+        self.native_text.value = doc.text()
+        try:
+            self.native_text.update()
+        except Exception:
+            pass
+        self._render_tabs()
+        self.ctx.settings.remember_opened(path)
+
+    def _render_tabs(self) -> None:
+        self.tabs_row.controls.clear()
+        for path in self._open_tabs:
+            name = path.rsplit("/", 1)[-1]
+            info = lang_info(path)
+            tab = ft.Container(
+                content=ft.Row([
+                    ft.Text(info["icon"], size=11, selectable=False,
+                            color=info["color"]),
+                    ft.Text(name, size=12, color="#ddd"),
+                    ft.IconButton(ft.Icons.CLOSE, icon_size=12,
+                                  on_click=lambda e, p=path: self.close_tab(p)),
+                ], spacing=2, tight=True),
+                bgcolor="#1e1e1e" if path == self._active_tab else "#2d2d2d",
+                padding=ft.Padding(left=8, top=4, right=8, bottom=4), border_radius=4,
+                on_click=lambda e, p=path: self.activate_tab(p),
+                border=ft.Border(ft.BorderSide(1, "#007acc"), ft.BorderSide(1, "#007acc"), ft.BorderSide(1, "#007acc"), ft.BorderSide(1, "#007acc")) if path == self._active_tab
+                else None)
+            self.tabs_row.controls.append(tab)
+        if not self._open_tabs:
+            self.tabs_row.controls.append(
+                ft.Text(self.L("open_editor_full"), color="#777", size=12))
+        try:
+            self.tabs_row.update()
+        except Exception:
+            pass
+
+    def activate_tab(self, path: str) -> None:
+        self.open_doc(path)
+
+    def close_tab(self, path: str) -> None:
+        if path in self._open_tabs:
+            self._open_tabs.remove(path)
+        if self.ctx.docs:
+            self.ctx.docs.close(path)
+        if self._active_tab == path:
+            self._active_tab = self._open_tabs[0] if self._open_tabs else ""
+            if self._active_tab:
+                self.open_doc(self._active_tab)
+            else:
+                self.native_text.value = ""
+        self._render_tabs()
+
+    # ------------------------------------------------------------- git side
+    def _side_git(self) -> list[ft.Control]:
+        if not self.ctx.git or not self.ctx.git.is_repo():
+            return [
+                ft.Text("no git repository", size=12, color="#777"),
+                ft.FilledButton("git init + first commit",
+                                  on_click=self.git_init),
+                ft.OutlinedButton(self.L("git_clone"),
+                                  on_click=self.git_clone),
+            ]
+        state = self._git_state_cached or self.ctx.git.status().as_dict()
+        self._git_state_cached = state
+        controls = [
+            ft.Row([
+                ft.Text(f"⑂ {state['branch']}", size=12, color="#bbb"),
+                ft.Container(expand=True),
+                ft.IconButton(ft.Icons.REFRESH, icon_size=16,
+                              on_click=lambda e: self.refresh_git()),
+            ], height=30),
+            ft.Row([
+                ft.IconButton(ft.Icons.CLOUD_UPLOAD, icon_size=16,
+                              tooltip=self.L("git_push"), on_click=self.git_push),
+                ft.IconButton(ft.Icons.CLOUD_DOWNLOAD, icon_size=16,
+                              tooltip=self.L("git_pull"), on_click=self.git_pull),
+                ft.Container(expand=True),
+                ft.TextButton(self.L("git_commit"), on_click=self.git_commit),
+            ], height=30),
+            ft.Text("Changes", size=11, color="#9d9d9d"),
+        ]
+        for f in state["staged"] + state["unstaged"] + state["untracked"]:
+            controls.append(self._git_row(f))
+        if not (state["staged"] or state["unstaged"] or state["untracked"]):
+            controls.append(ft.Text("  (clean)", size=12, color="#555"))
+        return controls
+
+    _git_state_cached: dict = {}
+
+    def _git_row(self, f: dict) -> ft.Control:
+        badge = {"M": ("M", "#e2c08d"), "A": ("A", "#7bc74d"),
+                 "D": ("D", "#c94f6d"), "?": ("U", "#73c991")}.get(
+            f["status"], ("·", "#888"))
+        return ft.Row([
+            ft.Container(content=ft.Text(badge[0], size=10, color="#1e1e1e",
+                                         selectable=False),
+                         bgcolor=badge[1], border_radius=3,
+                         padding=ft.Padding(2,2,2,2)),
+            ft.Text(f["path"], size=12, color="#ccc", expand=True, no_wrap=True),
+            ft.IconButton(ft.Icons.ADD, icon_size=13,
+                          on_click=lambda e, p=f["path"]: self.git_stage([p])),
+            ft.IconButton(ft.Icons.REMOVE, icon_size=13,
+                          on_click=lambda e, p=f["path"]: self.git_unstage([p])),
+            ft.IconButton(ft.Icons.UNDO, icon_size=13,
+                          on_click=lambda e, p=f["path"]: self.git_discard([p])),
+        ], spacing=2, tight=True)
+
+    def refresh_git(self) -> None:
+        def worker():
+            try:
+                state = self.ctx.git.status().as_dict()
+                self._git_state_cached = state
+                bus.publish(EV_GIT_STATE, state=state)
+                self.render_sidebar("git")
+            except Exception as exc:
+                self.ctx.log(str(exc))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_init(self, e=None) -> None:
+        def worker():
+            if self.ctx.git is None:
+                return
+            self.ctx.git.init()
+            (Path(self.ctx.workspace_root) / ".gitignore").write_text(
+                "__pycache__/\n*.pyc\nnode_modules/\n.env\n", "utf-8")
+            self.ctx.git.stage([".gitignore"])
+            if self.ctx.git.is_repo():
+                self.ctx.git.commit("initial commit")
+            self.ctx.log("git initialized")
+            self.render_sidebar("git")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_stage(self, paths: list[str]) -> None:
+        def worker():
+            self.ctx.git.stage(paths)
+            self.refresh_git()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_unstage(self, paths: list[str]) -> None:
+        def worker():
+            self.ctx.git.unstage(paths)
+            self.refresh_git()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_discard(self, paths: list[str]) -> None:
+        def worker():
+            self.ctx.git.discard(paths)
+            for p in paths:
+                if self.ctx.docs:
+                    self.ctx.docs.refresh_from_disk(
+                        str(Path(self.ctx.workspace_root) / p))
+            self.refresh_git()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_commit(self, e=None) -> None:
+        async def go():
+            msg = await self.prompt(self.L("git_commit"), "update")
+            if msg is None:
+                return
+            def worker():
+                try:
+                    out = self.ctx.git.commit(msg)
+                    self.ctx.log(out or "committed")
+                except Exception as exc:
+                    self.ctx.log(f"commit: {exc}")
+                self.refresh_git()
+            threading.Thread(target=worker, daemon=True).start()
+        self.page.run_task(go)
+
+    def git_push(self, e=None) -> None:
+        def worker():
+            tok = self.ctx.settings.get("github.pat", "")
+            try:
+                out = self.ctx.git.push(token=tok)
+                self.ctx.log(out or "pushed")
+            except Exception as exc:
+                self.ctx.log(f"push: {exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_pull(self, e=None) -> None:
+        def worker():
+            tok = self.ctx.settings.get("github.pat", "")
+            try:
+                out = self.ctx.git.pull(token=tok)
+                self.ctx.log(out or "pulled")
+            except Exception as exc:
+                self.ctx.log(f"pull: {exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def git_clone(self, e=None) -> None:
+        async def go():
+            url = await self.prompt(self.L("git_clone"),
+                                    "https://github.com/user/repo.git")
+            if not url:
+                return
+            def worker():
+                try:
+                    tok = self.ctx.settings.get("github.pat", "")
+                    dest = str(Path(default_workspace_root()) /
+                               url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+                    self.ctx.git.clone(url, dest, token=tok)
+                    self.ctx.open_workspace(dest)
+                    self.render_sidebar("explorer")
+                    self.ctx.log(f"cloned -> {dest}")
+                except Exception as exc:
+                    self.ctx.log(f"clone: {exc}")
+            threading.Thread(target=worker, daemon=True).start()
+        self.page.run_task(go)
+
+    # -------------------------------------------------------- remote panel
+    def _side_remote(self) -> list[ft.Control]:
+        controls = []
+        hosts = self.ctx.settings.get("remote_hosts", []) or []
+        controls.append(ft.Text(self.L("activity_remote"), size=11,
+                                color="#9d9d9d"))
+        for h in hosts:
+            connected = self.ctx.remote_name == h.get("name")
+            controls.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.DNS_OUTLINED if not connected
+                            else ft.Icons.DNS, size=16,
+                            color="#7bc74d" if connected else "#888"),
+                    ft.Text(f"{h.get('user','')}@{h.get('host','')}",
+                            size=12, color="#ccc", expand=True),
+                    ft.IconButton(ft.Icons.CLOSE, icon_size=13,
+                                  on_click=lambda e, n=h.get("name"):
+                                  self.remote_remove(n)),
+                ], tight=True),
+                on_click=lambda e, p=dict(h): self.remote_connect(p),
+                ink=True))
+        if self.ctx.remote:
+            controls.append(ft.Text(
+                f"root: {self.ctx.remote.remote_root}", size=11, color="#9d9d9d"))
+            controls.append(ft.Row([
+                ft.TextButton(self.L("disconnect"),
+                              on_click=lambda e: self.remote_disconnect()),
+            ]))
+        controls.append(ft.OutlinedButton("+ " + self.L("connect"),
+                                          on_click=self.remote_add))
+        return controls
+
+    def remote_add(self, e=None) -> None:
+        async def go():
+            host = await self.prompt("SSH host", "192.168.1.10")
+            if not host:
+                return
+            user = await self.prompt("SSH user", "root")
+            pwd = await self.prompt("SSH password", "")
+            root = await self.prompt("Remote root", f"/home/{user}/projects")
+            profile = {"name": f"{user}@{host}", "host": host,
+                       "port": 22, "user": user,
+                       "auth": {"password": pwd}, "root": root}
+            self.ctx.settings.upsert_remote_host(profile)
+            self.remote_connect(profile)
+        self.page.run_task(go)
+
+    def remote_connect(self, profile: dict) -> None:
+        def worker():
+            try:
+                self.ctx.open_remote(profile)
+                self.ctx.log("remote connected")
+                self.render_sidebar("remote")
+            except Exception as exc:
+                self.ctx.log(f"remote: {exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def remote_disconnect(self) -> None:
+        if self.ctx.remote:
+            try:
+                self.ctx.remote.close()
+            except Exception:
+                pass
+        self.ctx.remote = None
+        self.ctx.remote_name = None
+        self.render_sidebar("remote")
+
+    def remote_remove(self, name: str) -> None:
+        self.ctx.settings.del_remote_host(name)
+        self.render_sidebar("remote")
+
+    # ---------------------------------------------------- extensions panel
+    def _side_extensions(self) -> list[ft.Control]:
+        self.ext_query = ft.TextField(hint_text=self.L("search_marketplace"),
+                                      dense=True, on_submit=self.ext_search)
+        controls = [
+            ft.Row([self.ext_query,
+                    ft.IconButton(ft.Icons.SEARCH, on_click=self.ext_search)],
+                   spacing=4),
+            ft.Text("Installed", size=11, color="#9d9d9d"),
+        ]
+        for ext in self.ctx.extensions.list_installed():
+            controls.append(ft.Row([
+                ft.Text(ext["label"], size=12, color="#ccc", expand=True,
+                        no_wrap=True),
+                ft.Text(ext["version"], size=10, color="#777"),
+                ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=13,
+                              on_click=lambda e, i=ext["id"]:
+                              self.ext_uninstall(i)),
+            ], tight=True))
+        if self._ext_results:
+            controls.append(ft.Text("Marketplace results", size=11,
+                                    color="#9d9d9d"))
+            for r in self._ext_results[:20]:
+                controls.append(ft.Container(
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Text(r["label"] or r["id"], size=12,
+                                    color="#eee", expand=True, no_wrap=True),
+                            ft.Text(f"⇩{r.get('downloadCount', 0):,}",
+                                    size=10, color="#777"),
+                        ], tight=True),
+                        ft.Text(r.get("description", ""), size=10, color="#888",
+                                max_lines=2),
+                        ft.Row([
+                            ft.FilledButton(self.L("install"), height=26,
+                                           on_click=lambda e, i=r["id"]:
+                                           self.ext_install(i)),
+                        ], tight=True),
+                    ], spacing=2),
+                    bgcolor="#2d2d2d", padding=6, border_radius=6))
+        return controls
+
+    _ext_results: list = []
+
+    def ext_search(self, e=None) -> None:
+        q = (getattr(self, "ext_query", None) and self.ext_query.value) or ""
+        def worker():
+            try:
+                self._ext_results = self.ctx.extensions.search(q)
+                if not self._ext_results:
+                    self.ctx.log("no extensions found (offline?)")
+            except Exception as exc:
+                self.ctx.log(f"search: {exc}")
+            self.render_sidebar("extensions")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def ext_install(self, ext_id: str) -> None:
+        def worker():
+            try:
+                self.ctx.log(self.L("downloading", name=ext_id))
+                ext = self.ctx.extensions.install(ext_id)
+                if ext:
+                    self.ctx.publish_event({"type": "theme"})
+            except Exception as exc:
+                self.ctx.log(f"install: {exc}")
+            self.render_sidebar("extensions")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def ext_uninstall(self, ext_id: str) -> None:
+        self.ctx.extensions.uninstall(ext_id)
+        self.render_sidebar("extensions")
+
+    # -------------------------------------------------------- runtimes side
+    def _side_runtimes(self) -> list[ft.Control]:
+        controls = [ft.Text(self.L("activity_run"), size=11, color="#9d9d9d")]
+        for r in self.ctx.runtimes.status():
+            controls.append(ft.Container(
+                content=ft.Row([
+                    ft.Container(content=ft.Text(
+                        "✔" if r["installed"] else "○", size=11,
+                        color="#7bc74d" if r["installed"] else "#777",
+                        selectable=False), width=18),
+                    ft.Column([
+                        ft.Text(r["name"], size=12, color="#ccc", no_wrap=True),
+                        ft.Text(r["version"] or "not installed", size=10,
+                                color="#888"),
+                    ], spacing=0, expand=True),
+                    ft.IconButton(ft.Icons.DOWNLOAD, icon_size=14,
+                                  visible=not r["installed"],
+                                  on_click=lambda e, i=r["id"]:
+                                  self._maybe_install(
+                                      i, self.L("runtime_install_prompt",
+                                                name=r["name"]))),
+                ], spacing=6, tight=True),
+                bgcolor="#2d2d2d", padding=6, border_radius=6))
+        return controls
+
+    # ---------------------------------------------------------- search side
+    def _side_search(self) -> list[ft.Control]:
+        self.search_field = ft.TextField(hint_text="grep…", dense=True,
+                                         on_submit=self._do_search)
+        return [
+            ft.Row([self.search_field,
+                    ft.IconButton(ft.Icons.SEARCH, on_click=self._do_search)]),
+            ft.Container(content=self._search_results, expand=True),
+        ]
+
+    _search_results: ft.ListView = ft.ListView(expand=True, spacing=2)
+
+    def _do_search(self, e=None) -> None:
+        q = self.search_field.value or ""
+        if not q or not self.ctx.tree:
+            return
+        def worker():
+            view = ft.ListView(expand=True, spacing=2)
+            found = 0
+            for fp in self.ctx.tree.walk():
+                try:
+                    if q.lower() in self.ctx.tree.read(fp).decode(
+                            "utf-8", "replace").lower():
+                        view.controls.append(
+                            ft.Text(fp, size=11, color="#73c991"))
+                        found += 1
+                        if found > 200:
+                            break
+                except Exception:
+                    continue
+            view.controls.append(ft.Text(f"{found} matches", size=10,
+                                         color="#777"))
+            self._search_results = view
+            self.render_sidebar("search")
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------- settings
+    def open_settings(self, e=None) -> None:
+        s = self.ctx.settings
+        lang_dd = ft.Dropdown(value=s.get("ui_language", "en"),
+                              options=[ft.dropdown.Option(o) for o in
+                                        ("en", "fa", "both")],
+                              label=self.L("language"), dense=True)
+        theme_dd = ft.Dropdown(value=s.get("theme_mode", "dark"),
+                               options=[ft.dropdown.Option(o) for o in
+                                        ("dark", "light")],
+                               label=self.L("theme"), dense=True)
+        font_sz = ft.Slider(min=10, max=22, divisions=12,
+                            value=s.get("font_size", 14),
+                            label="{value}")
+        pat = ft.TextField(value=s.get("github.pat", ""), password=True,
+                           can_reveal_password=True, label="GitHub PAT")
+        git_user = ft.TextField(value=s.get("git.username", ""),
+                                label="git user.name")
+        git_email = ft.TextField(value=s.get("git.email", ""),
+                                 label="git user.email")
+
+        def save(e=None):
+            s.set("ui_language", lang_dd.value)
+            s.set("theme_mode", theme_dd.value)
+            s.set("font_size", int(font_sz.value or 14))
+            s.set("github.pat", pat.value.strip())
+            s.set("git.username", git_user.value.strip())
+            s.set("git.email", git_email.value.strip())
+            self.page.rtl = s.get("ui_language") == "fa"
+            self.page.theme_mode = (ft.ThemeMode.DARK if
+                                   s.get("theme_mode") != "light"
+                                   else ft.ThemeMode.LIGHT)
+            self.ctx.publish_event({"type": "theme",
+                                    "dark": s.get("theme_mode") != "light"})
+            self.set_status(self.L("settings_saved"))
+            self.page.pop_dialog()
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(self.L("activity_settings")),
+            content=ft.Column([lang_dd, theme_dd, font_sz, pat, git_user,
+                               git_email], tight=True, scroll=ft.ScrollMode.AUTO,
+                              spacing=8),
+            actions=[ft.TextButton(self.L("save"), on_click=save),
+                     ft.TextButton(self.L("cancel"),
+                                   on_click=lambda e: self.page.pop_dialog())],
+        )
+        self.page.show_dialog(dlg)
+
+    # ------------------------------------------------------------ data panel
+    def _side_data(self) -> list[ft.Control]:
+        """Data tools: CSV/Excel viewer, databases, REST client, TODOs.
+        Native replacements for Rainbow CSV / Excel Viewer / SQLTools /
+        REST Client / Todo Tree extensions."""
+        controls: list[ft.Control] = [
+            ft.Text(self.L("activity_data"), size=11, color="#9d9d9d"),
+            ft.Row([
+                ft.FilledButton("CSV", height=30,
+                                on_click=lambda e: self.pick_data_file(".csv")),
+                ft.FilledButton("Excel", height=30,
+                                on_click=lambda e: self.pick_data_file(".xlsx")),
+                ft.FilledButton(self.L("db_connect"), height=30,
+                                on_click=self.db_connect_prompt),
+            ], spacing=4),
+            ft.Row([
+                ft.OutlinedButton(self.L("scan_todos"), height=28,
+                                 on_click=self.scan_todos),
+                ft.OutlinedButton(self.L("rest_client"), height=28,
+                                  on_click=self.show_rest_client),
+            ], spacing=4),
+            ft.Divider(height=1),
+        ]
+        # current CSV table view (if any)
+        if self._csv_view_path:
+            controls.extend(self._csv_view())
+        # saved db connections
+        controls.append(ft.Text(self.L("db_connections"), size=11,
+                                color="#9d9d9d"))
+        for p in self.ctx.databases.saved_profiles():
+            connected = p.get("name") in self.ctx.databases.connections
+            controls.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.DATA_OBJECT if not connected else ft.Icons.DATA_OBJECT, size=16,
+                            color="#7bc74d" if connected else "#888"),
+                    ft.Text(f"{p.get('name')} ({p.get('type','sqlite')})",
+                            size=12, color="#ccc", expand=True),
+                    ft.IconButton(ft.Icons.CLOSE, icon_size=13,
+                                  on_click=lambda e, n=p.get("name"):
+                                  self.db_remove(n)),
+                ], tight=True),
+                on_click=lambda e, pr=dict(p): self.db_open(pr), ink=True))
+        if self._db_view:
+            controls.extend(self._db_view)
+        if self._todo_results:
+            controls.append(ft.Divider(height=1))
+            controls.append(ft.Text(self.L("todos_panel"), size=11,
+                                    color="#9d9d9d"))
+            controls.extend(self._todo_results[:15])
+        return controls
+
+    _csv_view_path: str = ""
+    _csv_table: list = []
+    _db_view: list = []
+    _todo_results: list = []
+
+    def pick_data_file(self, suffix: str) -> None:
+        """Open a CSV (native) or Excel (needs openpyxl) file into the view."""
+        if not self.ctx.tree:
+            return
+        async def go():
+            path = await self.ctx.pick_data_file(suffix)
+            if path:
+                self._load_data_view(path)
+        self.page.run_task(go)
+
+    def _load_data_view(self, path: str) -> None:
+        from ..integrations import datatools
+        if path.lower().endswith((".csv", ".tsv")):
+            def worker():
+                try:
+                    data = datatools.load_csv(path, page=0, page_size=50)
+                    self._csv_view_path = path
+                    self._csv_table = data
+                except Exception as exc:
+                    self.ctx.log(f"csv: {exc}")
+                self.render_sidebar("data")
+            threading.Thread(target=worker, daemon=True).start()
+        elif path.lower().endswith((".xlsx", ".xls")):
+            if not datatools.openpyxl_available():
+                self.ctx.log(self.L("db_driver_missing",
+                                    cmd=datatools.openpyxl_install_command()))
+                return
+            def worker():
+                try:
+                    sheets = datatools.list_sheets(path)
+                    data = datatools.load_sheet(path, sheets[0] if sheets else None)
+                    self._csv_view_path = path
+                    self._csv_table = data
+                    data["sheet"] = sheets[0] if sheets else ""
+                except Exception as exc:
+                    self.ctx.log(f"xlsx: {exc}")
+                self.render_sidebar("data")
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _csv_view(self) -> list[ft.Control]:
+        data = self._csv_table
+        if not data or not data.get("columns"):
+            return [ft.Text("(no data)", size=11, color="#777")]
+        name = self._csv_view_path.rsplit("/", 1)[-1]
+        cols: list[ft.Control] = [
+            ft.Text(f"{name} · {data.get('total', 0)} rows · "
+                    f"delim {data.get('delimiter', ',')}", size=10, color="#888"),
+            ft.Text(self.L("edit_cell"), size=10, color="#777"),
+        ]
+        rows = data.get("rows", [])[:12]  # mobile: preview page
+        for i, row in enumerate(rows):
+            cells = []
+            for j, cell in enumerate(row[:6]):
+                cells.append(ft.Container(
+                    content=ft.Text(str(cell), size=11, color="#ddd",
+                                     no_wrap=True),
+                    bgcolor="#2d2d2d", padding=ft.Padding(4, 2, 4, 2),
+                    border_radius=3, ink=True,
+                    on_click=lambda e, ri=i, cj=j: self._edit_csv_cell(ri, cj)))
+            cols.append(ft.Row(cells, spacing=3, scroll=ft.ScrollMode.AUTO))
+        return cols
+
+    def _edit_csv_cell(self, ri: int, cj: int) -> None:
+        from ..integrations import datatools
+        current = ""
+        try:
+            current = str(self._csv_table["rows"][ri][cj])
+        except Exception:
+            pass
+        async def go():
+            new = await self.prompt("cell", current)
+            if new is None:
+                return
+            def worker():
+                try:
+                    datatools.update_csv_cell(self._csv_view_path, ri, cj, new)
+                    self._load_data_view(self._csv_view_path)
+                except Exception as exc:
+                    self.ctx.log(f"csv edit: {exc}")
+            threading.Thread(target=worker, daemon=True).start()
+        self.page.run_task(go)
+
+    # ----------------------------------------------------------------- databases
+    def db_connect_prompt(self, e=None) -> None:
+        async def go():
+            dtype = await self.prompt("type (sqlite/mysql/postgres/mongodb/redis)",
+                                       "sqlite")
+            if not dtype:
+                return
+            profile = {"name": f"{dtype}-1", "type": dtype}
+            if dtype == "sqlite":
+                path = await self.prompt("db file path", "")
+                profile["path"] = path or ""
+            else:
+                profile["host"] = (await self.prompt("host", "127.0.0.1")) or ""
+                profile["port"] = int((await self.prompt("port", "")) or 0)
+                profile["user"] = (await self.prompt("user", "")) or ""
+                profile["password"] = (await self.prompt("password", "")) or ""
+                profile["database"] = (await self.prompt("database", "")) or ""
+            self.db_open(profile)
+        self.page.run_task(go)
+
+    def db_open(self, profile: dict) -> None:
+        def worker():
+            try:
+                conn = self.ctx.databases.open(profile)
+                self.ctx.databases.upsert_profile(profile)
+                tables = conn.list_tables()
+                self._db_view = [
+                    ft.Text(f"✔ {profile['name']}: {len(tables)} tables",
+                            size=11, color="#7bc74d")]
+                for t in tables[:20]:
+                    self._db_view.append(ft.Container(
+                        content=ft.Row([
+                            ft.Icon(ft.Icons.TABLE_CHART, size=14,
+                                    color="#888"),
+                            ft.Text(t["name"], size=12, color="#ccc",
+                                    expand=True),
+                        ], tight=True),
+                        on_click=lambda e, n=t["name"]: self.db_browse(
+                            profile["name"], n),
+                        ink=True))
+            except Exception as exc:
+                self.ctx.log(f"db: {exc}")
+                self._db_view = [ft.Text(str(exc)[:120], size=11, color="#c94f6d")]
+            self.render_sidebar("data")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def db_browse(self, name: str, table: str) -> None:
+        def worker():
+            conn = self.ctx.databases.connections.get(name)
+            if not conn:
+                return
+            try:
+                page = conn.select_page(table, page=0, page_size=20)
+                self._db_view.append(ft.Divider(height=1))
+                self._db_view.append(
+                    ft.Text(f"{table} · {page['total']} rows", size=11,
+                            color="#9d9d9d"))
+                header = ft.Row([ft.Text(c, size=10, color="#569cd6",
+                                         no_wrap=True) for c in page["columns"][:6]],
+                                spacing=4, scroll=ft.ScrollMode.AUTO)
+                self._db_view.append(header)
+                for row in page["rows"][:12]:
+                    self._db_view.append(ft.Row(
+                        [ft.Text("" if c is None else str(c), size=11,
+                                 color="#ccc", no_wrap=True)
+                         for c in row[:6]], spacing=4,
+                        scroll=ft.ScrollMode.AUTO))
+            except Exception as exc:
+                self.ctx.log(f"db browse: {exc}")
+            self.render_sidebar("data")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def db_remove(self, name: str) -> None:
+        self.ctx.databases.close(name)
+        self.ctx.databases.remove_profile(name)
+        self.render_sidebar("data")
+
+    # -------------------------------------------------------------------- TODOs
+    def scan_todos(self, e=None) -> None:
+        from ..integrations import datatools
+        if not self.ctx.tree:
+            return
+        def worker():
+            items = datatools.scan_workspace(self.ctx.tree)
+            stats = datatools.todo_stats(items)
+            self._todo_results = [
+                ft.Text(f"{stats['items']} items in {stats['files']} files · "
+                        + " ".join(f"{k}:{v}" for k, v in stats["byTag"].items()),
+                        size=11, color="#e2c08d")]
+            for fp, found in items.items():
+                self._todo_results.append(ft.Container(
+                    content=ft.Column([
+                        ft.Text(fp.rsplit("/", 1)[-1], size=11, color="#73c991"),
+                        *[ft.Text(f"{it['tag']} L{it['line']}: {it['text']}",
+                                  size=10, color="#999") for it in found[:5]],
+                    ], spacing=1),
+                    on_click=lambda e, p=fp: self.open_doc(p), ink=True))
+            self.render_sidebar("data")
+        threading.Thread(target=worker, daemon=True).start()
+
+    # -------------------------------------------------------------- REST client
+    def show_rest_client(self, e=None) -> None:
+        method = ft.Dropdown(value="GET", dense=True, height=40,
+                             options=[ft.dropdown.Option(m) for m in
+                                      ("GET", "POST", "PUT", "PATCH", "DELETE")])
+        url = ft.TextField(hint_text="https://api…", dense=True)
+        headers = ft.TextField(hint_text="Authorization: Bearer …", dense=True,
+                               multiline=True, min_lines=1, max_lines=3)
+        body = ft.TextField(hint_text='{"json": true}', dense=True, multiline=True,
+                            min_lines=1, max_lines=4)
+        result = ft.Text("", size=11, color="#ccc", selectable=True)
+
+        def send(ev=None):
+            from ..integrations import datatools
+            def worker():
+                res = datatools.http_request(method.value, url.value or "",
+                                             headers.value or "", body.value or "")
+                if not res.get("ok"):
+                    result.value = f"✗ {res.get('error', '')[:200]}"
+                else:
+                    result.value = (f"{res['status']} {res['reason']} · "
+                                    f"{res['elapsed_ms']}ms · "
+                                    f"{res.get('size', 0)}B\n"
+                                    f"{res.get('body', '')[:500]}")
+                self.ctx.log(f"REST {method.value} {url.value} -> "
+                             f"{res.get('status', res.get('error', ''))}")
+                try:
+                    result.update()
+                except Exception:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
+
+        url.on_submit = send
+        dlg = ft.AlertDialog(
+            title=ft.Text(self.L("rest_client")),
+            content=ft.Column([method, url, headers, body, result], tight=True,
+                              spacing=6, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton(self.L("send_request"), on_click=send),
+                     ft.TextButton(self.L("close_tab"),
+                                   on_click=lambda e: self.page.pop_dialog())])
+        self.page.show_dialog(dlg)
+
+    # ---------------------------------------------------------- server control
+    def _side_server(self) -> list[ft.Control]:
+        controls: list[ft.Control] = [
+            ft.Text(self.L("activity_server"), size=11, color="#9d9d9d")]
+        if not self.ctx.serverctl:
+            controls.append(ft.Text(self.L("no_remote"), size=11, color="#c94f6d"))
+            controls.append(ft.OutlinedButton(self.L("activity_remote"),
+                             on_click=lambda e: self.render_sidebar("remote")))
+            return controls
+        controls.append(ft.OutlinedButton(self.L("server_snapshot"),
+                         on_click=self.srv_refresh))
+        if self._srv_view:
+            controls.extend(self._srv_view)
+        controls.append(ft.OutlinedButton(self.L("docker_panel"),
+                         on_click=self.srv_docker))
+        return controls
+
+    _srv_view: list = []
+
+    def srv_refresh(self, e=None) -> None:
+        if not self.ctx.serverctl:
+            return
+        def worker():
+            try:
+                snap = self.ctx.serverctl.snapshot()
+                self._srv_view = [
+                    ft.Text(f"{snap.get('HOSTNAME', snap.get('host',''))}",
+                            size=12, color="#ddd", weight=ft.FontWeight.BOLD),
+                    ft.Text(snap.get("KERNEL", ""), size=10, color="#888"),
+                    ft.Text(f"up: {snap.get('UPTIME','')}", size=11, color="#ccc"),
+                    ft.Text(f"load: {snap.get('LOAD','')}", size=11, color="#ccc"),
+                    ft.Text(f"mem: {snap.get('MEM','')}", size=11, color="#ccc"),
+                    ft.Text(f"disk: {snap.get('DISK','')}", size=11, color="#ccc"),
+                    ft.Divider(height=1),
+                    ft.Text(self.L("service_ctl"), size=11, color="#9d9d9d"),
+                ]
+                for svc in (self.ctx.serverctl.list_services() or [])[:10]:
+                    row = ft.Container(content=ft.Row([
+                        ft.Text(svc["service"], size=11, color="#ccc", expand=True),
+                        ft.IconButton(ft.Icons.PLAY_ARROW, icon_size=14,
+                                      on_click=lambda e, s=svc["service"]:
+                                      self.srv_service(s, "start")),
+                        ft.IconButton(ft.Icons.PAUSE, icon_size=14,
+                                      on_click=lambda e, s=svc["service"]:
+                                      self.srv_service(s, "stop")),
+                        ft.IconButton(ft.Icons.REFRESH, icon_size=14,
+                                      on_click=lambda e, s=svc["service"]:
+                                      self.srv_service(s, "restart")),
+                    ], tight=True), ink=True)
+                    self._srv_view.append(row)
+            except Exception as exc:
+                self.ctx.log(f"server: {exc}")
+            self.render_sidebar("server")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def srv_service(self, service: str, action: str) -> None:
+        def worker():
+            res = self.ctx.serverctl.service_action(service, action)
+            self.ctx.log(f"systemctl {action} {service}: "
+                         f"{res.get('output','')[:120]}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def srv_docker(self, e=None) -> None:
+        if not self.ctx.serverctl:
+            return
+        def worker():
+            containers = self.ctx.serverctl.docker_ps()
+            lines = [ft.Text(f"{c['name']}: {c['status']} ({c['image']})",
+                            size=11, color="#ccc", selectable=True)
+                     for c in containers[:15]]
+            if not lines:
+                lines = [ft.Text("(no containers or no docker)", size=11,
+                                 color="#888")]
+            self._srv_view.extend([ft.Divider(height=1),
+                                   ft.Text(self.L("docker_panel"), size=11,
+                                           color="#9d9d9d"), *lines])
+            self.render_sidebar("server")
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ myket panel
+    def _side_myket(self) -> list[ft.Control]:
+        controls: list[ft.Control] = [
+            ft.Text(self.L("activity_myket"), size=11, color="#9d9d9d"),
+            ft.FilledButton(self.L("myket_update"), icon=ft.Icons.SYSTEM_UPDATE,
+                             on_click=lambda e: self._myket_call("check_for_update")),
+            ft.FilledButton(self.L("myket_rate"), icon=ft.Icons.STAR,
+                            on_click=lambda e: self._myket_call("open_rating")),
+            ft.OutlinedButton(self.L("myket_open"), icon=ft.Icons.INFO,
+                              on_click=lambda e: self._myket_call("open_app_page")),
+            ft.OutlinedButton(self.L("myket_dev"), icon=ft.Icons.APPS,
+                              on_click=lambda e: self._myket_call("show_developer_apps")),
+            ft.Text(self.L("myket_iab_note"), size=10, color="#777"),
+        ]
+        return controls
+
+    def _myket_call(self, fn: str) -> None:
+        async def go():
+            from ..integrations import myket
+            ok = await getattr(myket, fn)(self.page)
+            if not ok:
+                self.ctx.log("couldn't open Myket — is it installed?")
+        self.page.run_task(go)
+
+
+def build_app(ctx: AppContext) -> TakUI:
+    return TakUI(ctx)

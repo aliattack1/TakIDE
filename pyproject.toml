@@ -1,0 +1,73 @@
+[project]
+name = "TakIDE"
+version = "0.1.0"
+description = "TakIDE — a VSCode-like IDE for Android built with Flet: Monaco editing, Open VSX extensions, git, remote SSH and Termux terminal."
+requires-python = ">=3.11"
+dependencies = [
+    "flet==1.1.4",
+    "dulwich>=1.0",
+    "markdown>=3.7",
+    "pygments>=2.17",
+    "paramiko>=3.4",
+    "requests>=2.31",
+]
+
+[project.scripts]
+takide = "main:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["takide", "takide.core", "takide.workspace", "takide.runtimes",
+            "takide.integrations", "takide.ui"]
+
+# ============================================================================
+# Flet build (APK) configuration
+# build with:  flet build apk   (see README for the full toolchain)
+# The app is published on Myket: package com.takide.app (see
+# takide/integrations/myket.py — intents + IAB constants).
+[tool.flet]
+org = "com.takide"
+project = "TakIDE"
+package_name = "app"
+output_dir = "build"
+# android packaging metadata
+[tool.flet.android]
+build_mode = "apk"
+# min_sdk_version = 24: Flutter 3.47+ ReleaseMinSdkCheck on the GitHub Actions
+# runner enforces 24 (same as TAKVPS learned the hard way).
+min_sdk_version = 24
+target_sdk_version = 34
+
+# permissions the IDE needs:
+# - INTERNET + ACCESS_NETWORK_STATE: Open VSX marketplace, git push/pull,
+#   GitHub API, remote SSH, extension downloads
+# - storage (scoped via app dirs + SAF; WRITE_EXTERNAL only up to SDK 32)
+# - FOREGROUND_SERVICE: keep the loopback editor server + termux bridge
+#   alive while the app is backgrounded during long runs
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.FOREGROUND_SERVICE" = true
+"android.permission.POST_NOTIFICATIONS" = true
+"android.permission.READ_EXTERNAL_STORAGE" = "maxSdkVersion=32"
+"android.permission.WRITE_EXTERNAL_STORAGE" = "maxSdkVersion=32"
+"android.permission.WAKE_LOCK" = true
+
+# package visibility (Android 11+ <queries>) so Termux components AND the
+# Myket store can be detected/launched:
+# - com.termux / tasker / api (RUN_COMMAND bridge, termux-api)
+# - ir.mservices.market (Myket — can_launch_url() needs this to detect the
+#   myket:// scheme before firing store intents)
+[tool.flet.android.queries]
+intent_actions = [
+    "com.termux.RUN_COMMAND",
+]
+packages = [
+    "com.termux",
+    "com.termux.tasker",
+    "com.termux.api",
+    "ir.mservices.market",
+]
