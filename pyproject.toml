@@ -52,8 +52,13 @@ target_sdk_version = 34
 "android.permission.ACCESS_NETWORK_STATE" = true
 "android.permission.FOREGROUND_SERVICE" = true
 "android.permission.POST_NOTIFICATIONS" = true
-"android.permission.READ_EXTERNAL_STORAGE" = "maxSdkVersion=32"
-"android.permission.WRITE_EXTERNAL_STORAGE" = "maxSdkVersion=32"
+# flet's pyproject parser requires a boolean OR an inline table for each
+# permission — a plain string ("maxSdkVersion=32") made `flet build apk`
+# die with "Invalid Android permission value ... Expected boolean or
+# inline table" before any Flutter step ran. Inline table is the value
+# form that serializes maxSdkVersion into the merged AndroidManifest.
+"android.permission.READ_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
+"android.permission.WRITE_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
 "android.permission.WAKE_LOCK" = true
 
 # package visibility (Android 11+ <queries>) so Termux components AND the
@@ -61,13 +66,15 @@ target_sdk_version = 34
 # - com.termux / tasker / api (RUN_COMMAND bridge, termux-api)
 # - ir.mservices.market (Myket — can_launch_url() needs this to detect the
 #   myket:// scheme before firing store intents)
+# Intent entries use the [[...queries.intent]] array-of-tables form from
+# the flet docs; `intent_actions = [...]` is not a documented key.
 [tool.flet.android.queries]
-intent_actions = [
-    "com.termux.RUN_COMMAND",
-]
 packages = [
     "com.termux",
     "com.termux.tasker",
     "com.termux.api",
     "ir.mservices.market",
 ]
+
+[[tool.flet.android.queries.intent]]
+action = "com.termux.RUN_COMMAND"

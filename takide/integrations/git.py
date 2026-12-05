@@ -216,8 +216,16 @@ class GitRepo:
 
     def commit(self, message: str) -> str:
         if self.use_cli:
+            # CI runners (GitHub Actions, Docker) have no global git
+            # identity, so a bare `git commit` fails with "Author identity
+            # unknown" / "empty ident name not allowed". Pass -c flags so
+            # the commit always carries an identity (mirrors what the
+            # dulwich path does via _identity()).
+            name, email = self._identity()
             cp = subprocess.run(
-                ["git", "commit", "-m", message], cwd=self.root,
+                ["git", "-c", f"user.name={name}",
+                 "-c", f"user.email={email}",
+                 "commit", "-m", message], cwd=self.root,
                 capture_output=True, text=True)
             if cp.returncode != 0:
                 raise GitError(cp.stderr or "commit failed")

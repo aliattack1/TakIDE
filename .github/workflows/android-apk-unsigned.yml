@@ -1,19 +1,28 @@
 # Same safety net as TAKVPS: unsigned APK build that does NOT need any
-# secrets — lets the workflow run green on forks and PRs, while the signed
-# workflow only runs with the keystore secrets present.
+# secrets — runs on forks and PRs while the signed workflow needs the
+# keystore secrets.
+#
+# NOTE: there is intentionally NO job-level `if:` here. The previous version
+# used `if: ${{ !env.KEYSTORE_BASE64 }}`, but GitHub Actions does NOT
+# support the `env` context at the job level (only at step level). The
+# workflow was rejected at validation time: the run "completed" in the same
+# second it started, with 0 jobs and no logs (run 47502159568). Detecting
+# the secret must happen inside a step (where env IS available), not on
+# the job.
 name: Build Android APK (Unsigned fallback)
 
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: apk-unsigned-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-unsigned:
-    # skip when the keystore secrets exist (the signed workflow handles it)
-    if: ${{ !env.KEYSTORE_BASE64 }}
-    continue-on-error: true
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
@@ -35,10 +44,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install flet flet-cli
 
-      - name: Pre-fetch serious_python
+      # Skip when the keystore secret exists — the SIGNED workflow is the
+      # one that should produce the artifact in that case (avoids double
+      # builds and keeps unsigned artifacts from being mistaken for
+      # releasable ones). env context IS valid at step level.
+      - name: Should this run? (skip when keystore secret present)
+        id: gate
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Keystore secret detected — signed workflow owns this build."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pre-fetch serious_python (warm Flutter + pub cache)
+        if: steps.gate.outputs.skip != 'true'
         run: flet build apk --verbose --yes || true
+        # `|| true` on purpose: this step only warms caches. It also surfaces
+        # pyproject errors early — the permission-table bug was first visible
+        # here ("Invalid Android permission value ... Expected boolean or
+        # inline table") before any Flutter compile started.
 
       - name: Patch serious_python mobilePyPiUrl
+        if: steps.gate.outputs.skip != 'true'
         run: |
           set -e
           file=$(find "$HOME/.pub-cache" -path "*serious_python-*/bin/package_command.dart" | head -1)
@@ -50,12 +81,14 @@ jobs:
           grep -n mobilePyPiUrl "$file"
 
       - name: Build unsigned APK
+        if: steps.gate.outputs.skip != 'true'
         run: |
           flet build apk --verbose --yes \
             --build-number ${{ github.run_number }} \
             --flutter-build-args=--android-skip-build-dependency-validation
 
       - name: Upload unsigned APK
+        if: steps.gate.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: takide-unsigned-apk
@@ -64,3 +97,30 @@ jobs:
             build/apk/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Debug — capture build diagnostics (on failure)
+        if: failure()
+        run: |
+          echo "========== build/flutter/android/app/build.gradle =========="
+          cat build/flutter/android/app/build.gradle 2>/dev/null | head -80 || \
+            echo "(build.gradle not found — flet didn't generate the Android shell)"
+          echo ""
+          echo "========== build/flutter/android/settings.gradle =========="
+          cat build/flutter/android/settings.gradle 2>/dev/null | head -40 || true
+          echo ""
+          echo "========== build/flutter/android/gradle.properties =========="
+          cat build/flutter/android/gradle.properties 2>/dev/null | head -40 || true
+          echo ""
+          echo "========== build tree (directories) =========="
+          find build -maxdepth 6 -type d 2>/dev/null | head -40 || true
+          echo ""
+          echo "========== any APK produced? =========="
+          find . -name "*.apk" 2>/dev/null || true
+          echo ""
+          echo "========== last 200 lines of flet verbose log =========="
+          log=$(find build -name "*.log" -type f 2>/dev/null | head -1)
+          if [ -n "$log" ]; then
+            tail -200 "$log"
+          else
+            echo "(no .log file found under build/)"
+          fi
