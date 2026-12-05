@@ -430,6 +430,14 @@ class AppContext:
             "tabSize": int(self.settings.get("tab_size", 4)),
             "wordWrap": bool(self.settings.get("word_wrap", False)),
             "minimap": bool(self.settings.get("minimap", True)),
+            # settings-dialog keys (editor_* prefix, newest UI) take
+            # precedence over legacy keys when the user saved them
+            "wordWrap": bool(self.settings.get(
+                "editor_wordwrap",
+                self.settings.get("word_wrap", False))),
+            "minimap": bool(self.settings.get(
+                "editor_minimap",
+                self.settings.get("minimap", True))),
             "large": large,
             "native_fallback": large and self.settings.get(
                 "editor_engine", "hybrid") == "hybrid",

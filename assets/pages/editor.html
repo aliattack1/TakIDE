@@ -34,6 +34,7 @@
     padding:0 12px; font-size:16px; font-family:Consolas, monospace; user-select:none;
     flex:none; box-sizing:border-box; }
   .kb:active { background:#094771; }
+  .kb-save { border-color:#7bc74d; color:#9fe273; } /* primary action */
   #monaco { width:100%; flex:1; min-height:120px; }
   #status { display:flex; gap:2px; background:#1b1b1b; color:#c8c8c8; font-size:12px;
     padding:0 4px; flex:none; height:44px; align-items:center;
@@ -184,6 +185,11 @@ async function openDoc(path) {
   activePath = path;
   removeWorkspacePicker();
   await ensureMonaco();
+  // mobile mitigations (Monaco officially targets desktop): on narrow
+  // viewports disable the minimap (tap-hijacking clutter) and force word
+  // wrap (horizontal pan fighting on touch). >= 900px keeps desktop UX.
+  const narrow = window.matchMedia("(max-width: 899px)").matches;
+  if (narrow) { meta.minimap = false; meta.wordWrap = true; }
   if (!editors[path]) {
     const ed = monaco.editor.create(document.getElementById("monaco"), {
       value: meta.content,
@@ -318,7 +324,17 @@ function refreshKeybar(language) {
     const escb = document.createElement("div");
     escb.className = "kb"; escb.textContent = "Esc";
     escb.onclick = () => ed.focus();
-    bar.append(undo, redo, find, palette, escb);
+    // Save + line-comment keys: research on touch code editors (Acode,
+    // VS Code mobile flows) shows save & comment are top-frequency touch
+    // actions. Ctrl+S already saves via addCommand; the save key exposes
+    // it to touch users, "//" toggles line comments on the selection.
+    const saveb = document.createElement("div");
+    saveb.className = "kb kb-save"; saveb.textContent = "⇩ save";
+    saveb.onclick = () => saveDoc();
+    const cmb = document.createElement("div");
+    cmb.className = "kb"; cmb.textContent = "//";
+    cmb.onclick = () => ed.trigger("keybar", "editor.action.commentLine", null);
+    bar.append(undo, redo, find, palette, escb, saveb, cmb);
   }
 }
 
