@@ -460,3 +460,58 @@ def test_ui_builds_full_tree(tmp: Path, monkeypatch):
             "TabBarView without expand=True renders as an unbounded-height "
             "Flutter error")
     ctx.shutdown()
+
+
+def test_workspace_files_api_and_events(tmp: Path):
+    """/api/workspace/files (new): lists files for the empty-state picker;
+    /events no longer crashes with NameError (EventFanout backlog bug)."""
+    ctx = AppContext(tmp / "docs", Path(__file__).parent.parent / "assets",
+                     headless=True)
+    ws = tmp / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "hi.py").write_text("x = 1\n", "utf-8")
+    (ws / "sub" / "deep.md").write_text("# d", "utf-8")
+    ctx.open_workspace(str(ws))
+    port = ctx.start_server(0)
+    tok = ctx.token
+    out = json.loads(urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/api/workspace/files?token={tok}").read())
+    names = [p.rsplit("/", 1)[-1] for p in out["files"]]
+    assert "hi.py" in names and "deep.md" in names, out
+    # bad token rejected
+    bad = json.loads(urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/api/workspace/files?token=WRONG").read())
+    assert "error" in bad
+    # /events long-poll: must return 200 [] (the NameError killed it before)
+    r = urllib.request.urlopen(
+        f"http://127.0.0.1:{port}/events?token={tok}&since=0", timeout=30)
+    body = r.read()
+    assert r.status == 200 and json.loads(body) is not None
+    ctx.shutdown()
+
+
+def test_explorer_tree_builds_without_icon_crash(tmp: Path):
+    """Regression for the 'Entry' object has no attribute 'icon' crash that
+    killed render_sidebar at startup: build the explorer control list for a
+    workspace with dirs + files and assert no exception and rows exist."""
+    from takide.ui.shell import TakUI
+    ctx = AppContext(tmp / "docs", Path(__file__).parent.parent / "assets",
+                     headless=True)
+    ws = tmp / "ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "a.py").write_text("a = 1\n", "utf-8")
+    (ws / "pkg" / "b.js").write_text("b()\n", "utf-8")
+    ctx.open_workspace(str(ws))
+    ui = TakUI(ctx)
+    ui.build()
+    controls = ui._side_explorer()  # used to raise AttributeError
+    assert controls, "explorer produced no controls"
+    # every view must render without exceptions (activity-bar wiring)
+    for view in ("explorer", "search", "runtimes"):
+        ui.side_content.controls.clear()
+        ui.render_sidebar(view)
+    # nested dir expansion path
+    ui._expanded_dirs.add(str(ws / "pkg"))
+    controls = ui._side_explorer()
+    assert controls, "expanded explorer produced no controls"
+    ctx.shutdown()

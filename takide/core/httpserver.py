@@ -71,11 +71,12 @@ class EventFanout:
     """Broadcast channel: WebView pages subscribe, Python publishes."""
 
     def __init__(self, backlog: int = 200):
+        self._backlog = backlog
         self._subs: list[queue.Queue] = []
         self._lock = threading.Lock()
 
     def subscribe(self) -> queue.Queue:
-        q: queue.Queue = queue.Queue(maxsize=backlog)
+        q: queue.Queue = queue.Queue(maxsize=self._backlog)
         with self._lock:
             self._subs.append(q)
         return q

@@ -112,12 +112,57 @@ async function loadDocs() {
   applyThemeMeta(data.themeName, data.dark);
   if (data.active) await openDoc(data.active);
   else if (data.docs.length) await openDoc(data.docs[0].path);
+  else {
+    // FIXED: with no open document, ensureMonaco() used to never run, so
+    // the page sat on "loading editor…" forever. Bootstrap Monaco first,
+    // then offer the workspace file list to pick a file.
+    await ensureMonaco();
+    await showWorkspacePicker();
+  }
+}
+
+async function showWorkspacePicker() {
+  const box = document.getElementById("monaco");
+  try {
+    const data = await API.get("/api/workspace/files?token=" + encodeURIComponent(TOKEN));
+    const files = data.files || [];
+    const wrap = document.createElement("div");
+    wrap.id = "wsPicker";
+    wrap.style.cssText =
+      "position:absolute; inset:0; background:#1e1e1e; z-index:4; " +
+      "display:flex; flex-direction:column; align-items:center; " +
+      "justify-content:flex-start; padding-top:48px; gap:2px; overflow:auto;";
+    const title = document.createElement("div");
+    title.textContent = files.length ? "Open a file" : "No files in workspace";
+    title.style.cssText = "color:#bbb; font-size:15px; margin-bottom:14px;";
+    wrap.appendChild(title);
+    for (const f of files) {
+      const item = document.createElement("div");
+      item.textContent = f.split("/").pop();
+      item.dataset.path = f;
+      item.style.cssText =
+        "color:#ddd; font-size:13px; padding:6px 18px; cursor:pointer; " +
+        "border-radius:4px; max-width:80%; overflow:hidden; " +
+        "text-overflow:ellipsis; white-space:nowrap;";
+      item.onmouseenter = () => item.style.background = "#094771";
+      item.onmouseleave = () => item.style.background = "transparent";
+      item.onclick = () => openDoc(f);
+      wrap.appendChild(item);
+    }
+    box.parentElement.appendChild(wrap);
+  } catch (e) { console.warn("workspace picker failed", e); }
+}
+
+function removeWorkspacePicker() {
+  const w = document.getElementById("wsPicker");
+  if (w) w.remove();
 }
 
 async function openDoc(path) {
   const meta = await API.get("/api/editor/doc?path=" + encodeURIComponent(path) +
     "&token=" + encodeURIComponent(TOKEN));
   activePath = path;
+  removeWorkspacePicker();
   await ensureMonaco();
   if (!editors[path]) {
     const ed = monaco.editor.create(document.getElementById("monaco"), {

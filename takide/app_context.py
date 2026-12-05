@@ -244,6 +244,7 @@ class AppContext:
             ("GET", "/api/editor/state"): self._api_state,
             ("GET", "/api/editor/doc"): self._api_doc,
             ("GET", "/api/editor/raw"): self._api_raw,
+            ("GET", "/api/workspace/files"): self._api_workspace_files,
             ("GET", "/api/extensions/bundle"): self._api_ext_bundle,
             ("GET", "/api/extensions/asset"): self._api_ext_asset,
             ("GET", "/api/runtimes"): self._api_runtimes,
@@ -326,6 +327,31 @@ class AppContext:
         else:
             return {"error": "no fs"}
         return {"_b64": base64.b64encode(data).decode()}
+
+    def _api_workspace_files(self, qs: dict) -> dict:
+        """List workspace files (relative paths) for the editor's open-file
+        picker — shown when no document is open yet. Depth-limited."""
+        if not self._check_token(qs):
+            return {"error": "bad token"}
+        files: list[str] = []
+        if self.tree:
+            def walk(rel: str, depth: int) -> None:
+                if depth > 3:
+                    return
+                try:
+                    entries = self.tree.listdir(rel)
+                except Exception:
+                    return
+                for ent in entries:
+                    r = ent.path if ent.path else rel
+                    if ent.is_dir:
+                        walk(r, depth + 1)
+                    else:
+                        files.append(r)
+                if len(files) > 200:
+                    return
+            walk(self.tree.root, 0)
+        return {"files": files[:200]}
 
     def _api_save(self, body: dict) -> dict:
         if body.get("token") != self.token:

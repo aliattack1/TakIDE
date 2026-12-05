@@ -58,36 +58,40 @@ class TakUI:
                                    no_wrap=False)
         self.termux_badge = ft.Text("", size=11)
         self.branch_badge = ft.Text("∅", size=11)
+        self.activity_bar = self._build_activity_bar()
         self.body = ft.Row(expand=True, spacing=0)
         self.side = self._build_sidebar()
         self.editor_area = self._build_editor_area()
-        self.body.controls = [self.side, self.editor_area]
+        self.body.controls = [self.activity_bar, self.side, self.editor_area]
         self.bottom = self._build_bottom_panel()
+        # compact status-bar buttons: default IconButtons are 48px-wide
+        # Material tap targets; eight of them overflow/collide on a phone
+        # row. 30px targets + 14px glyphs fit comfortably.
+        def sb_btn(icon, tip, on_click):
+            return ft.IconButton(icon=icon, icon_size=14, tooltip=tip,
+                                  on_click=on_click, width=30, height=30,
+                                  style=ft.ButtonStyle(padding=0))
         self.statusbar = ft.Container(
             content=ft.Row([
-                ft.IconButton(ft.Icons.FOLDER_OPEN, icon_size=16,
-                              tooltip=self.L("open_workspace"),
-                              on_click=self.pick_workspace),
-                ft.IconButton(ft.Icons.PLAY_ARROW, icon_size=16,
-                              tooltip=self.L("run_file"),
-                              on_click=lambda e: self.run_active()),
+                sb_btn(ft.Icons.FOLDER_OPEN, self.L("open_workspace"),
+                       self.pick_workspace),
+                sb_btn(ft.Icons.PLAY_ARROW, self.L("run_file"),
+                       lambda e: self.run_active()),
+                ft.Container(width=4),
                 self.branch_badge,
-                ft.IconButton(ft.Icons.DATA_OBJECT, icon_size=16,
-                              tooltip=self.L("activity_data"),
-                              on_click=lambda e: self.render_sidebar("data")),
-                ft.IconButton(ft.Icons.DNS_OUTLINED, icon_size=16,
-                              tooltip=self.L("activity_server"),
-                              on_click=lambda e: self.render_sidebar("server")),
+                sb_btn(ft.Icons.DATA_OBJECT, self.L("activity_data"),
+                       lambda e: self.render_sidebar("data")),
+                sb_btn(ft.Icons.DNS_OUTLINED, self.L("activity_server"),
+                       lambda e: self.render_sidebar("server")),
                 ft.Container(expand=True, content=self.status_text),
-                ft.IconButton(ft.Icons.STOREFRONT, icon_size=16,
-                              tooltip=self.L("activity_myket"),
-                              on_click=lambda e: self.render_sidebar("myket")),
+                sb_btn(ft.Icons.STOREFRONT, self.L("activity_myket"),
+                       lambda e: self.render_sidebar("myket")),
                 self.termux_badge,
-                ft.IconButton(ft.Icons.SETTINGS, icon_size=16,
-                              on_click=lambda e: self.open_settings()),
-            ], spacing=4, tight=True),
+                sb_btn(ft.Icons.SETTINGS, None,
+                       lambda e: self.open_settings()),
+            ], spacing=2, tight=True),
             bgcolor="#007acc22", padding=ft.Padding(left=4, top=0, right=4, bottom=0),
-            height=34,
+            height=36,
         )
         return ft.Column([
             self.body,                     # activity+sidebar+editor
@@ -111,6 +115,58 @@ class TakUI:
             bgcolor="#252526", padding=6,
         )
         return self.side_panel
+
+    # VSCode-style activity rail: 48px wide, evenly spaced icon buttons
+    # with the active view highlighted. Without it, six of the nine
+    # sidebar views (git/search/remote/extensions/runtimes/myket) had NO
+    # UI entry point at all.
+    ACTIVITY_ICONS = [
+        ("explorer",   ft.Icons.FOLDER_OUTLINED,   "activity_explorer"),
+        ("search",     ft.Icons.SEARCH,            "activity_search"),
+        ("git",        ft.Icons.CALL_SPLIT,        "activity_git"),
+        ("remote",     ft.Icons.CLOUD_OUTLINED,    "activity_remote"),
+        ("extensions", ft.Icons.EXTENSION,         "activity_extensions"),
+        ("runtimes",   ft.Icons.DOWNLOAD_FOR_OFFLINE, "activity_run"),
+        ("data",       ft.Icons.DATA_OBJECT,       "activity_data"),
+        ("server",     ft.Icons.DNS_OUTLINED,      "activity_server"),
+    ]
+
+    def _build_activity_bar(self) -> ft.Control:
+        self._activity_buttons: dict[str, ft.IconButton] = {}
+        controls: list[ft.Control] = []
+        for view, icon, tip in self.ACTIVITY_ICONS:
+            def go(e, v=view):
+                self.render_sidebar(v)
+            btn = ft.IconButton(
+                icon=icon, icon_size=20,
+                tooltip=self.L(tip),
+                selected=(view == "explorer"),
+                on_click=go,
+                style=ft.ButtonStyle(
+                    padding=6,
+                    shape=ft.RoundedRectangleBorder(radius=8),
+                    bgcolor={
+                        ft.ControlState.DEFAULT: "#333333",
+                        ft.ControlState.HOVERED: "#3f3f3f",
+                        ft.ControlState.SELECTED: "#094771",
+                    },
+                ),
+            )
+            self._activity_buttons[view] = btn
+            controls.append(btn)
+        return ft.Container(
+            content=ft.Column(controls, alignment=ft.MainAxisAlignment.START,
+                              spacing=2),
+            width=52, bgcolor="#333333", padding=ft.Padding(0, 6, 0, 6),
+        )
+
+    def _set_activity_selection(self, view: str) -> None:
+        for v, btn in getattr(self, "_activity_buttons", {}).items():
+            btn.selected = (v == view)
+            try:
+                btn.update()
+            except Exception:
+                pass
 
     def _build_editor_area(self) -> ft.Control:
         self.tabs_row = ft.Row(spacing=2, scroll=ft.ScrollMode.AUTO)
@@ -221,10 +277,17 @@ class TakUI:
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.TextButton(self.L("terminal"), on_click=lambda e: self.show_bottom("terminal")),
-                    ft.TextButton(self.L("output"), on_click=lambda e: self.show_bottom("output")),
+                    ft.TextButton(self.L("terminal"),
+                                  on_click=lambda e: self.show_bottom("terminal"),
+                                  style=ft.ButtonStyle(padding=ft.Padding(8, 0, 8, 0))),
+                    ft.TextButton(self.L("output"),
+                                  on_click=lambda e: self.show_bottom("output"),
+                                  style=ft.ButtonStyle(padding=ft.Padding(8, 0, 8, 0))),
                     ft.Container(expand=True),
-                    ft.IconButton(ft.Icons.KEYBOARD_ARROW_DOWN, on_click=self.toggle_bottom),
+                    ft.IconButton(ft.Icons.KEYBOARD_ARROW_DOWN, icon_size=18,
+                                  width=32, height=32,
+                                  style=ft.ButtonStyle(padding=0),
+                                  on_click=self.toggle_bottom),
                 ], spacing=2, height=34),
                 self.bottom_tabs,
             ], spacing=0),
@@ -511,6 +574,7 @@ class TakUI:
     # =============================================================== sidebar
     def render_sidebar(self, view: str) -> None:
         self.side_view = view
+        self._set_activity_selection(view)
         self.side_header.value = self.L({
             "explorer": "activity_explorer",
             "git": "activity_git",
@@ -543,15 +607,23 @@ class TakUI:
     def _side_explorer(self) -> list[ft.Control]:
         if not self.ctx.tree:
             return [ft.Text(self.L("empty_side"), color="#777", size=12)]
+        # compact toolbar buttons (30px) with real spacing — the old row
+        # was three default-48px IconButtons at spacing=0, which overflowed
+        # and collided on narrow sidebars.
+        def tb_btn(icon, tip, on_click):
+            return ft.IconButton(icon=icon, icon_size=15, tooltip=tip,
+                                  on_click=on_click, width=30, height=30,
+                                  style=ft.ButtonStyle(padding=0))
         controls = [
             ft.Row([
-                ft.IconButton(ft.Icons.REFRESH, icon_size=16,
-                              on_click=lambda e: self.render_sidebar("explorer")),
-                ft.IconButton(ft.Icons.CREATE_NEW_FOLDER_OUTLINED, icon_size=16,
-                              on_click=self.new_folder),
-                ft.IconButton(ft.Icons.NOTE_ADD_OUTLINED, icon_size=16,
-                              on_click=self.new_file),
-            ], spacing=0, height=32),
+                tb_btn(ft.Icons.REFRESH, self.L("refresh"),
+                       lambda e: self.render_sidebar("explorer")),
+                tb_btn(ft.Icons.CREATE_NEW_FOLDER_OUTLINED, self.L("new_folder"),
+                       self.new_folder),
+                tb_btn(ft.Icons.NOTE_ADD_OUTLINED, self.L("new_file"),
+                       self.new_file),
+            ], spacing=6, height=32),
+            ft.Divider(height=1, color="#333"),
         ]
         root = self.ctx.workspace_root or ""
         controls.append(ft.Text(Path(root).name, size=12, color="#bbb",
@@ -567,32 +639,46 @@ class TakUI:
         except Exception:
             return
         for ent in entries:
-            indent = "  " * depth
+            # FIXED: this used `ent.icon`, but Entry has no `icon` attribute
+            # (name/path/is_dir/size/mtime/children) — it crashed the whole
+            # explorer sidebar at startup with "'Entry' object has no
+            # attribute 'icon'". Icons come from lang_info() / folder glyph.
+            if ent.is_dir:
+                glyph, gcolor = "▤", "#e5c07b"
+            else:
+                info = lang_info(ent.path)
+                glyph = info.get("icon", "≡")
+                gcolor = info.get("color", "#bbb")
+            # fixed-width icon cell + fixed indent so glyphs of different
+            # widths can't make names collide or drift across depths
             row = ft.Row([
-                ft.Text(indent, size=12, selectable=False),
-                ft.Text(ent.icon if ent.is_dir else
-                        lang_info(ent.path).get("icon", "≡"),
-                        size=12, color=lang_info(ent.path).get("color", "#bbb")
-                        if not ent.is_dir else "#e5c07b"),
+                ft.Container(width=16 * depth + 8),
+                ft.Container(content=ft.Text(glyph, size=13, color=gcolor,
+                                             selectable=False),
+                             width=22, alignment=ft.Alignment(-1, 0)),
                 ft.Text(ent.name, size=13, color="#ddd", expand=True,
-                        no_wrap=True),
+                        no_wrap=True, max_lines=1),
             ], spacing=2, tight=True)
             if ent.is_dir:
-                expanded = {"open": False}
-
-                def toggle(e, p=ent.path, box=expanded):
-                    box["open"] = not box["open"]
-                    self.render_sidebar("explorer")  # simple full refresh
+                def toggle(e, p=ent.path):
+                    if p in self._expanded_dirs:
+                        self._expanded_dirs.discard(p)
+                    else:
+                        self._expanded_dirs.add(p)
+                    self.render_sidebar("explorer")  # full refresh
                 row.on_click = toggle
-                if self._expanded_dirs and ent.path in self._expanded_dirs:
+                view.controls.append(
+                    ft.Container(content=row, ink=True,
+                                 padding=ft.Padding(0, 1, 0, 1)))
+                if ent.path in self._expanded_dirs:
                     self._fill_tree(view, ent.path, depth + 1)
             else:
                 def op(e, p=ent.path):
                     self.open_doc(p)
                 row.on_click = op
-            view.controls.append(
-                ft.Container(content=row, on_hover=None,
-                             ink=True, padding=ft.Padding(1,1,1,1)))
+                view.controls.append(
+                    ft.Container(content=row, ink=True,
+                                 padding=ft.Padding(0, 1, 0, 1)))
         try:
             view.update()
         except Exception:
@@ -600,26 +686,54 @@ class TakUI:
 
     _expanded_dirs: set = set()
 
+    def _safe_rel_name(self, name: str) -> Optional[str]:
+        """Validate a user-typed file/folder name: strip whitespace/slashes,
+        reject empty, hidden and path-traversal names ('..', 'a/../../b')."""
+        name = (name or "").strip().strip("/").replace("\\", "/")
+        parts = [p.strip() for p in name.split("/")]
+        if not name or any(not p for p in parts):
+            return None
+        if any(p in (".", "..") for p in parts):
+            return None
+        return "/".join(parts)
+
     def new_file(self, e=None) -> None:
         async def go():
             name = await self.prompt(self.L("new_file"), "untitled.py")
             if not name:
                 return
-            root = self.ctx.workspace_root
-            p = Path(root) / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("", "utf-8")
+            rel = self._safe_rel_name(name)
+            if not rel:
+                self.set_status(f"{self.L('error')}: invalid name {name!r}")
+                return
+            try:
+                # ctx.tree.write validates the path stays inside the
+                # workspace and creates parent dirs
+                self.ctx.tree.write(rel, b"")
+            except Exception as exc:
+                self.set_status(f"{self.L('error')}: {exc}")
+                return
+            self.set_status(f"created {rel}")
             self.render_sidebar("explorer")
-            self.open_doc(str(p))
+            self.open_doc(str(Path(self.ctx.workspace_root) / rel))
         self.page.run_task(go)
 
     def new_folder(self, e=None) -> None:
         async def go():
             name = await self.prompt(self.L("new_folder"), "folder")
-            if name:
-                (Path(self.ctx.workspace_root) / name).mkdir(
-                    parents=True, exist_ok=True)
-                self.render_sidebar("explorer")
+            if not name:
+                return
+            rel = self._safe_rel_name(name)
+            if not rel:
+                self.set_status(f"{self.L('error')}: invalid name {name!r}")
+                return
+            try:
+                self.ctx.tree.mkdir(rel)
+            except Exception as exc:
+                self.set_status(f"{self.L('error')}: {exc}")
+                return
+            self.set_status(f"created {rel}/")
+            self.render_sidebar("explorer")
         self.page.run_task(go)
 
     def open_doc(self, path: str) -> None:
@@ -730,18 +844,20 @@ class TakUI:
         badge = {"M": ("M", "#e2c08d"), "A": ("A", "#7bc74d"),
                  "D": ("D", "#c94f6d"), "?": ("U", "#73c991")}.get(
             f["status"], ("·", "#888"))
+
+        def gb(icon, fn):
+            return ft.IconButton(icon=icon, icon_size=13, width=28, height=28,
+                                  style=ft.ButtonStyle(padding=0),
+                                  on_click=lambda e, p=f["path"]: fn([p]))
         return ft.Row([
             ft.Container(content=ft.Text(badge[0], size=10, color="#1e1e1e",
                                          selectable=False),
                          bgcolor=badge[1], border_radius=3,
                          padding=ft.Padding(2,2,2,2)),
             ft.Text(f["path"], size=12, color="#ccc", expand=True, no_wrap=True),
-            ft.IconButton(ft.Icons.ADD, icon_size=13,
-                          on_click=lambda e, p=f["path"]: self.git_stage([p])),
-            ft.IconButton(ft.Icons.REMOVE, icon_size=13,
-                          on_click=lambda e, p=f["path"]: self.git_unstage([p])),
-            ft.IconButton(ft.Icons.UNDO, icon_size=13,
-                          on_click=lambda e, p=f["path"]: self.git_discard([p])),
+            gb(ft.Icons.ADD, self.git_stage),
+            gb(ft.Icons.REMOVE, self.git_unstage),
+            gb(ft.Icons.UNDO, self.git_discard),
         ], spacing=2, tight=True)
 
     def refresh_git(self) -> None:
