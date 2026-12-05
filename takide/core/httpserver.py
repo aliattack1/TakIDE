@@ -146,6 +146,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             fn = self.server.api.get(("GET", route))
             if fn:
                 try:
+                    # same three token carriers as do_POST
+                    tok = self.headers.get("X-Tak-Token")
+                    if tok:
+                        qs.setdefault("token", tok)
                     return self._json(fn(qs))
                 except Exception as exc:
                     return self._json({"error": str(exc)}, code=500)
@@ -170,7 +174,18 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         route = parsed.path
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         body = self._read_body()
+        # Token can arrive three ways (see editor.html): the X-Tak-Token
+        # header on every fetch, a `token` query param, or a `token` field
+        # in the JSON body. Accept any of them so GET and POST endpoints
+        # validate consistently. The handlers read `qs`/`body`, so inject
+        # the header value into both views.
+        tok = self.headers.get("X-Tak-Token")
+        if tok:
+            qs.setdefault("token", tok)
+            if isinstance(body, dict):
+                body.setdefault("token", tok)
         fn = self.server.api.get(("POST", route))
         if fn:
             try:
@@ -183,7 +198,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # X-Tak-Token must be allowed or preflight rejects every authorized
+        # editor fetch that sends the token via header.
+        self.send_header("Access-Control-Allow-Headers",
+                          "Content-Type, X-Tak-Token")
         self.end_headers()
 
     def _inject_token(self, data: bytes) -> bytes:

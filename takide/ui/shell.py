@@ -114,19 +114,22 @@ class TakUI:
 
     def _build_editor_area(self) -> ft.Control:
         self.tabs_row = ft.Row(spacing=2, scroll=ft.ScrollMode.AUTO)
-        self.editor_host = ft.Stack([
-            ft.Container(bgcolor="#1e1e1e", expand=True),
-        ], expand=True)
         self.native_editor = self._make_native_editor()
         self.editor_container = ft.Container(
             content=self.native_editor, expand=True, bgcolor="#1e1e1e")
         self.placeholder = self._make_placeholder()
-        self.editor_stack = ft.Stack([self.placeholder], expand=True)
+        # BUG fixed: the stack used to hold ONLY the placeholder; the
+        # native editor container was created but never added, so after
+        # opening a file the empty-state splash stayed on screen forever
+        # and nothing could be edited. Both children live in the stack;
+        # open_doc()/close_tab() flip their visibility.
+        self.editor_stack = ft.Stack(
+            [self.editor_container, self.placeholder], expand=True)
+        self.editor_container.visible = False
+        self.placeholder.visible = True
         return ft.Column([
             ft.Container(content=self.tabs_row, height=38, bgcolor="#252526"),
-            ft.Stack([
-                self.editor_stack,
-            ], expand=True),
+            self.editor_stack,
         ], spacing=0, expand=True)
 
     def _make_placeholder(self) -> ft.Control:
@@ -191,12 +194,19 @@ class TakUI:
         self.bottom_tabs = ft.Tabs(
             length=2,
             selected_index=0,
+            # expand=True: the Tabs must take all remaining height of the
+            # fixed-height bottom panel. Without it the TabBarView gets an
+            # UNBOUNDED height and Flutter refuses to render it ("Error
+            # displaying TabBarView: height is unbounded") — the terminal
+            # and output panes never showed and the panel was dead.
             expand=True,
             content=ft.Column(controls=[
                 ft.TabBar(tabs=[
                     ft.Tab(label=self.L("terminal")),
                     ft.Tab(label=self.L("output")),
                 ]),
+                # expand=True on the TabBarView gives it the bounded
+                # height of this Column (the panel below the TabBar).
                 ft.TabBarView(controls=[
                     ft.Column([ft.Row([
                         self.term_input,
@@ -205,8 +215,8 @@ class TakUI:
                     ]), self.terminal_view], expand=True, spacing=4),
                     ft.Container(content=self.output_view,
                                  expand=True, bgcolor="#1a1a1a"),
-                ]),
-            ]),
+                ], expand=True),
+            ], expand=True),
         )
         return ft.Container(
             content=ft.Column([
@@ -346,13 +356,34 @@ class TakUI:
             return True
 
     def open_monaco(self, e=None) -> None:
-        """Launch the full-screen Monaco editing surface (in-app web view)."""
+        """Launch the full-screen Monaco editing surface (in-app web view).
+
+        Waits for the loopback server /health first: on slower devices the
+        WebView can open before the server thread has bound its port, and
+        the user sees an inscrutable net::-ERR_CONNECTION_REFUSED page.
+        """
         async def go():
-            url = f"http://127.0.0.1:{self.ctx.port}/pages/editor.html"
-            await self.ctx.url_launcher.launch_url(
-                url, mode=ft.LaunchMode.IN_APP_WEB_VIEW,
-                web_view_configuration=ft.WebViewConfiguration(
-                    enable_javascript=True, enable_dom_storage=True))
+            import urllib.request
+            url = f"http://127.0.0.1:{self.ctx.port}/health"
+            for _ in range(30):
+                try:
+                    urllib.request.urlopen(url, timeout=1).read()
+                    break
+                except Exception:
+                    await asyncio.sleep(0.2)
+            else:
+                self.set_status(self.L("error") + ": editor server not ready")
+                return
+            try:
+                await self.ctx.url_launcher.launch_url(
+                    f"http://127.0.0.1:{self.ctx.port}/pages/editor.html",
+                    mode=ft.LaunchMode.IN_APP_WEB_VIEW,
+                    web_view_configuration=ft.WebViewConfiguration(
+                        enable_javascript=True, enable_dom_storage=True))
+            except Exception as exc:
+                # e.g. no WebView provider on the device — say so instead of
+                # appearing to do nothing.
+                self.set_status(f"{self.L('error')}: {exc}")
         self.page.run_task(go)
         self.set_status(self.L("open_editor_full"))
 
@@ -600,12 +631,19 @@ class TakUI:
         if path not in self._open_tabs:
             self._open_tabs.append(path)
         self.native_text.value = doc.text()
-        try:
-            self.native_text.update()
-        except Exception:
-            pass
+        self._set_editor_visible(True)
         self._render_tabs()
         self.ctx.settings.remember_opened(path)
+
+    def _set_editor_visible(self, editor_on: bool) -> None:
+        """Show the native editor (or the empty-state placeholder)."""
+        self.editor_container.visible = editor_on
+        self.placeholder.visible = not editor_on
+        for c in (self.editor_container, self.placeholder):
+            try:
+                c.update()
+            except Exception:
+                pass
 
     def _render_tabs(self) -> None:
         self.tabs_row.controls.clear()
@@ -648,6 +686,7 @@ class TakUI:
                 self.open_doc(self._active_tab)
             else:
                 self.native_text.value = ""
+                self._set_editor_visible(False)
         self._render_tabs()
 
     # ------------------------------------------------------------- git side

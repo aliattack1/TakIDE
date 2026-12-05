@@ -153,6 +153,21 @@ def test_http_api_and_static(tmp: Path):
     # token check
     bad = get(f"/api/editor/state?token=WRONG")
     assert "error" in bad
+    # token via X-Tak-Token HEADER (what editor.html sends on every
+    # fetch): server must accept it for GET and POST alike — saves from
+    # the Monaco page carry NO token in the body.
+    hdr = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/editor/state",
+        headers={"X-Tak-Token": tok})
+    st2 = json.loads(urllib.request.urlopen(hdr).read())
+    assert "error" not in st2
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/editor/save",
+        data=json.dumps({"path": str(ws / "hi.py"),
+                         "content": "print(4)"}).encode(),
+        headers={"Content-Type": "application/json", "X-Tak-Token": tok})
+    saved = json.loads(urllib.request.urlopen(req).read())
+    assert saved.get("ok"), saved
     # static page has token injected
     html = urllib.request.urlopen(
         f"http://127.0.0.1:{port}/pages/editor.html").read().decode()
@@ -412,4 +427,36 @@ def test_markdown_api_endpoint(tmp: Path):
         headers={"Content-Type": "application/json"})
     out = json.loads(urllib.request.urlopen(req).read())
     assert "<h1" in out["html"]
+    ctx.shutdown()
+
+
+# ------------------------------------------------------------------- ui smoke
+def test_ui_builds_full_tree(tmp: Path, monkeypatch):
+    """The whole control tree must construct without exceptions and every
+    TabBarView must sit inside a bounded-height parent (the unbounded
+    TabBarView made the bottom panel render as a Flutter error box).
+    on_mount needs a page, so only build() is exercised here."""
+    from takide.ui.shell import TakUI
+    ctx = AppContext(tmp / "docs", Path(__file__).parent.parent / "assets",
+                     headless=True)
+    ws = tmp / "w"; ws.mkdir()
+    (ws / "m.py").write_text("x = 1\n", "utf-8")
+    ctx.open_workspace(str(ws))
+    ui = TakUI(ctx)
+    tree = ui.build()
+    assert tree is not None
+
+    def walk(c):
+        yield c
+        for ch in getattr(c, "controls", None) or []:
+            yield from walk(ch)
+        for ch in getattr(c, "content", None) and [c.content] or []:
+            yield from walk(ch)
+
+    tbv = [c for c in walk(tree) if type(c).__name__ == "TabBarView"]
+    assert tbv, "TabBarView missing from tree"
+    for v in tbv:
+        assert getattr(v, "expand", None), (
+            "TabBarView without expand=True renders as an unbounded-height "
+            "Flutter error")
     ctx.shutdown()

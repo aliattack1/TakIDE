@@ -99,22 +99,33 @@ class AppContext:
         return best
 
     async def pick_directory(self) -> Optional[str]:
-        """Open the OS directory picker; returns a local path or None."""
+        """Open the OS directory picker; returns a local path or None.
+
+        Bug fixed here: this used `ft.FilePicker(page=self.page)`, but
+        FilePicker.__init__ has no `page` kwarg in flet 1.x — the TypeError
+        was swallowed by the except, picker stayed None, and the "Open
+        workspace" button silently did NOTHING on Android. Construct
+        plain, append to page.services (that is what binds it to the page),
+        then await the dialog.
+        """
         try:
             import flet as ft
-            picker = ft.FilePicker(page=self.page) if getattr(
-                self, "page", None) else None
+            picker = ft.FilePicker() if getattr(self, "page", None) else None
         except Exception:
             picker = None
         if picker is None:
             return None
         self.page.services.append(picker)
-        path = await picker.get_directory_path(
-            initial_directory=str(Path.home()))
         try:
-            self.page.services.remove(picker)
+            path = await picker.get_directory_path(
+                initial_directory=str(default_workspace_root()))
         except Exception:
-            pass
+            return None
+        finally:
+            try:
+                self.page.services.remove(picker)
+            except Exception:
+                pass
         return path
 
     def status(self, msg: str) -> None:

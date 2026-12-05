@@ -41,6 +41,16 @@ build_mode = "apk"
 min_sdk_version = 24
 target_sdk_version = 34
 
+# The Monaco editor surface is an in-app WebView pointed at the IDE's own
+# loopback HTTP server (http://127.0.0.1:<port>/pages/editor.html). Android
+# 9+ blocks ALL cleartext HTTP in WebViews — including loopback — unless the
+# manifest carries android:usesCleartextTraffic="true"; without it the editor
+# dies with net::ERR_CLEARTEXT_NOT_PERMITTED on every open.
+# networkSecurityConfig would be stricter, but there is no flet option for
+# it, and the loopback server is the only plain-HTTP endpoint we load.
+[tool.flet.android.manifest_application]
+usesCleartextTraffic = true
+
 # permissions the IDE needs:
 # - INTERNET + ACCESS_NETWORK_STATE: Open VSX marketplace, git push/pull,
 #   GitHub API, remote SSH, extension downloads
