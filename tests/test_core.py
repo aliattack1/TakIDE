@@ -187,13 +187,17 @@ def test_git_lifecycle(tmp: Path):
     st = r.status()
     paths = [f.path for f in st.unstaged] + [f.path for f in st.staged]
     assert "a.txt" in paths
-    assert st.branch in ("main", "master")
+    # default branch depends on the environment: CI runners have no global
+    # init.defaultBranch, so `git init` creates "master" there, while dev
+    # machines often default to "main".
+    default_branch = st.branch
+    assert default_branch in ("main", "master")
     log = r.log()
     assert log and log[0]["subject"] == "first"
     r.checkout("dev", create=True)
     names = [b["name"] for b in r.branches()]
-    assert "dev" in names and "main" in names
-    r.checkout("main")
+    assert "dev" in names and default_branch in names
+    r.checkout(default_branch)
 
 
 def test_git_detect(tmp: Path):
@@ -215,26 +219,38 @@ def test_termux_intent_and_agent():
 
 
 def test_termux_agent_protocol():
-    """Run the agent source standalone and speak its JSON-line protocol."""
-    import subprocess, socket
+    """Run the agent source standalone and speak its JSON-line protocol.
+
+    Uses a dedicated ephemeral port (ORBIT_AGENT_PORT env var, which the
+    agent reads) instead of the default 9099: a leaked agent from an
+    earlier run once held 9099 and every later test run connected to that
+    stale one-command-at-a-time agent and stalled the suite for its full
+    600 s socket timeout. An owned port also means the test can't collide
+    with anything else in the sandbox/CI runner.
+    """
+    import subprocess, socket, time
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     src = AGENT_SOURCE.replace(
         '#!/data/data/com.termux/files/usr/bin/python3', '#!/usr/bin/env python3')
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
         fh.write(src); agent = fh.name
     os.chmod(agent, 0o755)
     proc = subprocess.Popen([sys.executable, agent],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env={**os.environ, "ORBIT_AGENT_PORT": str(port)})
     try:
-        import time
         for _ in range(50):
             try:
-                s = socket.create_connection(("127.0.0.1", 9099), timeout=0.3)
+                s = socket.create_connection(("127.0.0.1", port), timeout=0.3)
                 break
             except OSError:
                 time.sleep(0.1)
         else:
             raise AssertionError("agent did not listen")
         with s:
+            s.settimeout(10)  # never block the suite on a broken agent
             s.sendall(json.dumps(
                 {"cmd": ["echo", "takide-protocol-ok"]}).encode() + b"\n")
             buf = b""
