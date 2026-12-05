@@ -70,6 +70,11 @@ usesCleartextTraffic = true
 "android.permission.READ_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
 "android.permission.WRITE_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
 "android.permission.WAKE_LOCK" = true
+# All-files-access (Android 11+): lets users open /storage/emulated/0 as a
+# real workspace — the file-create EPERM on 'untitled.py.takide-tmp' was
+# exactly this missing permission. Requires a Play-Store justification
+# for distribution, but this app is side-loaded, so it is appropriate.
+"android.permission.MANAGE_EXTERNAL_STORAGE" = true
 
 # package visibility (Android 11+ <queries>) so Termux components AND the
 # Myket store can be detected/launched:

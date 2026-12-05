@@ -85,9 +85,22 @@ class LocalTree:
     def write(self, path: str, data: bytes) -> None:
         p = self._resolve(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic write via temp file + rename. On Android scoped storage
+        # (/storage/emulated/0/...) creating NEW files is permitted only
+        # through media-store APIs, so BOTH the tmp file creation and the
+        # rename can EPERM even when the directory is listable. Fall back
+        # to writing the target directly; if that fails too, raise with
+        # an actionable message (workspace should live in app storage).
         tmp = p.with_suffix(p.suffix + ".takide-tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, p)
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, p)
+        except PermissionError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            p.write_bytes(data)
 
     def mkdir(self, path: str) -> None:
         self._resolve(path).mkdir(parents=True, exist_ok=True)

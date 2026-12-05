@@ -68,7 +68,7 @@ jobs:
           [ -s "$HOME/takide.keystore" ] || { echo "::error::decoded keystore is empty — KEYSTORE_BASE64 is invalid"; exit 1; }
 
       - name: Pre-fetch serious_python
-        run: flet build apk --verbose --yes || true
+        run: flet build apk --verbose --yes --arch arm64-v8a || true
 
       - name: Patch serious_python mobilePyPiUrl
         run: |
@@ -88,6 +88,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           flet build apk --verbose --yes \
+            --arch arm64-v8a \
             --build-number ${{ github.run_number }} \
             --android-signing-key-store "$HOME/takide.keystore" \
             --android-signing-key-store-password "$KEYSTORE_PASSWORD" \

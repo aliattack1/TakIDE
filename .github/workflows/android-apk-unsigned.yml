@@ -62,7 +62,7 @@ jobs:
 
       - name: Pre-fetch serious_python (warm Flutter + pub cache)
         if: steps.gate.outputs.skip != 'true'
-        run: flet build apk --verbose --yes || true
+        run: flet build apk --verbose --yes --arch arm64-v8a || true
         # `|| true` on purpose: this step only warms caches. It also surfaces
         # pyproject errors early — the permission-table bug was first visible
         # here ("Invalid Android permission value ... Expected boolean or
@@ -80,10 +80,14 @@ jobs:
           sed -i 's|const mobilePyPiUrl = "https://pypi.flet.dev";|const mobilePyPiUrl = "https://pypi.flet.dev/";|' "$file"
           grep -n mobilePyPiUrl "$file"
 
-      - name: Build unsigned APK
+      # arm64-v8a ONLY: the fat APK shipped 4 ABIs (~3x the needed native
+      # libs). Every phone/tablet from ~2017 onward is arm64; 32-bit-only
+      # devices can't run modern Flutter anyway. One ABI ≈ one third the size.
+      - name: Build unsigned APK (arm64-v8a only)
         if: steps.gate.outputs.skip != 'true'
         run: |
           flet build apk --verbose --yes \
+            --arch arm64-v8a \
             --build-number ${{ github.run_number }} \
             --flutter-build-args=--android-skip-build-dependency-validation
 

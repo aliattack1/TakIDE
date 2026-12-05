@@ -74,6 +74,10 @@ class TakUI:
             self.appbar = self._build_appbar()
             self.body.controls = [self.editor_area]
             self.side.visible = False
+            # phones: the terminal panel starts CLOSED so the editor keeps
+            # its height (it eats 240px — a third of the screen); it opens
+            # from the appbar terminal icon and shows output on demand.
+            self.bottom.visible = False
             main = ft.Column(
                 [self.appbar, self.body, self.bottom], spacing=0, expand=True)
             return ft.Column([main, self.activity_bar], spacing=0, expand=True)
@@ -108,12 +112,17 @@ class TakUI:
                                  width=48, height=48,
                                  icon_color="#d4d4d4",
                                  style=ft.ButtonStyle(padding=0))
+        # terminal toggle: opens/closes the bottom panel from the appbar so
+        # the panel never permanently steals editor height on phones
+        self.term_toggle_btn = ap(ft.Icons.TERMINAL, self.L("terminal"),
+                                  self.toggle_terminal_panel)
         return ft.Container(
             content=ft.Row([
                 ap(ft.Icons.FOLDER_OPEN, self.L("open_workspace"),
                    self.pick_workspace),
                 self.ws_title,
                 ft.Container(expand=True),
+                self.term_toggle_btn,
                 ap(ft.Icons.PLAY_ARROW, self.L("run_file"),
                    lambda e: self.run_active(), icon_size=24),
                 ap(ft.Icons.SETTINGS, self.L("settings"),
@@ -449,7 +458,16 @@ class TakUI:
                     ft.IconButton(ft.Icons.KEYBOARD_ARROW_DOWN, icon_size=18,
                                   width=32, height=32,
                                   style=ft.ButtonStyle(padding=0),
-                                  on_click=self.toggle_bottom),
+                                  on_click=self.toggle_bottom,
+                                  tooltip=self.L("collapse")),
+                    # real close: hides the panel completely (reopen via the
+                    # appbar terminal icon) — the panel used to permanently
+                    # eat 240px of editor height with no way out
+                    ft.IconButton(ft.Icons.CLOSE, icon_size=18,
+                                  width=32, height=32,
+                                  style=ft.ButtonStyle(padding=0),
+                                  on_click=self.close_bottom,
+                                  tooltip=self.L("close")),
                 ], spacing=2, height=34),
                 self.bottom_tabs,
             ], spacing=0),
@@ -464,11 +482,52 @@ class TakUI:
             pass
 
     def toggle_bottom(self, e=None) -> None:
-        self.bottom.height = 36 if self.bottom.height and self.bottom.height > 60 else 240
+        """Collapse/expand the terminal panel between header-only and full."""
+        self.bottom.height = 34 if self.bottom.height and self.bottom.height > 60 else 240
         try:
             self.bottom.update()
         except Exception:
             pass
+
+    def close_bottom(self, e=None) -> None:
+        """Hide the bottom panel entirely (reopen from the appbar terminal
+        icon). On phones the panel now STARTS closed so the editor keeps
+        its height; output arriving while closed flashes the status bar."""
+        self.bottom.visible = False
+        self._bottom_flash = False
+        try:
+            self.bottom.update()
+        except Exception:
+            pass
+        self._sync_terminal_btn()
+
+    def open_bottom(self, view: str = "terminal") -> None:
+        self.bottom.visible = True
+        self.show_bottom(view)
+        try:
+            self.bottom.update()
+        except Exception:
+            pass
+        self._sync_terminal_btn()
+
+    def _sync_terminal_btn(self) -> None:
+        btn = getattr(self, "term_toggle_btn", None)
+        if btn is not None:
+            btn.icon = (ft.Icons.TERMINAL_OUTLINED if self.bottom.visible
+                        else ft.Icons.TERMINAL)
+            btn.tooltip = (self.L("terminal") if not self.bottom.visible
+                          else self.L("close") + " " + self.L("terminal"))
+            try:
+                btn.update()
+            except Exception:
+                pass
+
+    def toggle_terminal_panel(self, e=None) -> None:
+        """Appbar terminal icon: open when hidden, close when shown."""
+        if self.bottom.visible:
+            self.close_bottom()
+        else:
+            self.open_bottom("terminal")
 
     # ============================================================ lifecycle
     def on_mount(self, page: ft.Page) -> None:
@@ -517,6 +576,10 @@ class TakUI:
         self._terminal_lines.append(line)
         self._append_list(self.terminal_view, line)
         self._append_list(self.output_view, line)
+        # panel hidden (phone default): tease the last line in the status
+        # bar so output is not silently invisible
+        if not self.bottom.visible:
+            self.set_status(line[-90:])
 
     def _ev_git(self, p: dict) -> None:
         state = p.get("state") or {}
@@ -622,17 +685,22 @@ class TakUI:
 
     def new_project(self, e=None) -> None:
         async def go():
-            name = await self.prompt(self.L("new_project"), "hello-world")
-            if not name:
-                return
-            root = Path(default_workspace_root()) / name
-            root.mkdir(parents=True, exist_ok=True)
-            (root / "main.py").write_text(
-                'print("hello from TakIDE")\n', "utf-8")
-            (root / "README.md").write_text(
-                f"# {name}\n\nCreated with TakIDE on Android.\n", "utf-8")
-            self.ctx.open_workspace(str(root))
-            self.render_sidebar("explorer")
+            try:
+                name = await self.prompt(self.L("new_project"), "hello-world")
+                if not name:
+                    return
+                # safe default root: app-private on Android (never the
+                # scoped /storage/emulated dir where creates EPERM)
+                root = Path(default_workspace_root()) / name
+                root.mkdir(parents=True, exist_ok=True)
+                (root / "main.py").write_text(
+                    'print("hello from TakIDE")\n', "utf-8")
+                (root / "README.md").write_text(
+                    f"# {name}\n\nCreated with TakIDE on Android.\n", "utf-8")
+                self.ctx.open_workspace(str(root))
+                self.render_sidebar("explorer")
+            except Exception as exc:
+                self._report_exc("new_project", exc)
         self.page.run_task(go)
 
     def run_active(self, e=None) -> None:
@@ -640,6 +708,7 @@ class TakUI:
             self.set_status(self.L("error") + ": no file")
             return
         path = self._active_tab
+        self.open_bottom("output")   # show the run output where it lands
         def worker():
             res = self.ctx.run_file(path)
             if res.get("needs_install"):
@@ -651,7 +720,14 @@ class TakUI:
             ok = await self.confirm(prompt, self.L("install"))
             if ok:
                 def worker():
-                    self.ctx.install_runtime(rid)
+                    res = self.ctx.install_runtime(rid)
+                    if not res.get("ok"):
+                        # real reason on screen + log (old code dropped it)
+                        self._flash(f"{self.L('error')}: "
+                                    f"{res.get('error', 'install failed')}")
+                    else:
+                        self._flash(f"{rid}: "
+                                    f"{(res.get('output') or '')[-120:]}")
                 threading.Thread(target=worker, daemon=True).start()
         self.page.run_task(go)
 
@@ -667,6 +743,18 @@ class TakUI:
             pass
         self.ctx.log(f"$ {cmd}")
         def worker():
+            # remote shell mode: every typed line runs on the SSH host
+            if getattr(self, "_term_target", "local") == "remote" \
+                    and self.ctx.remote is not None:
+                try:
+                    res = self.ctx.remote.run(cmd, timeout=120)
+                    for ln in ((res.get("out") or "") + (res.get("err") or "")
+                               ).splitlines():
+                        self.ctx.log(ln)
+                    self.ctx.log(f"exit {res.get('code')}")
+                except Exception as exc:
+                    self.ctx.log(f"ssh: {exc}")
+                return
             if self.ctx.termux.available and self.ctx.termux.is_agent_up():
                 out = self.ctx.termux.exec_shell(
                     cmd, cwd=self.ctx.workspace_root,
@@ -1177,13 +1265,74 @@ class TakUI:
         if self.ctx.remote:
             controls.append(ft.Text(
                 f"root: {self.ctx.remote.remote_root}", size=11, color="#9d9d9d"))
+            controls.append(ft.Text(
+                "workspace is REMOTE — explorer, open, save & run now "
+                "operate over SSH/SFTP", size=10, color="#7bc74d"))
+            # remote command box: run any command on the host, output goes
+            # to the terminal panel (auto-opens)
+            self.remote_cmd = ft.TextField(
+                hint_text="ssh: ls -la", dense=True,
+                on_submit=self.remote_run_command, expand=True)
             controls.append(ft.Row([
-                ft.TextButton(self.L("disconnect"),
-                              on_click=lambda e: self.remote_disconnect()),
-            ]))
+                self.remote_cmd,
+                ft.IconButton(ft.Icons.PLAY_ARROW, icon_size=16,
+                              on_click=self.remote_run_command,
+                              tooltip="run on host"),
+                ft.IconButton(ft.Icons.TERMINAL, icon_size=16,
+                              on_click=lambda e: self.remote_open_shell(),
+                              tooltip="open shell"),
+            ], spacing=4))
+            controls.append(ft.Row([
+                ft.FilledButton(self.L("activity_explorer") + " →",
+                                height=34,
+                                on_click=lambda e: self.remote_show_explorer()),
+                ft.OutlinedButton(self.L("disconnect"),
+                                  on_click=lambda e: self.remote_disconnect()),
+            ], spacing=4))
         controls.append(ft.OutlinedButton("+ " + self.L("connect"),
                                           on_click=self.remote_add))
         return controls
+
+    def remote_run_command(self, e=None) -> None:
+        """Run the typed command on the SSH host; output to terminal."""
+        if not self.ctx.remote:
+            return
+        cmd = (getattr(self, "remote_cmd", None) and
+               self.remote_cmd.value or "").strip()
+        if not cmd:
+            return
+        self.open_bottom("terminal")
+        def worker():
+            try:
+                res = self.ctx.remote.run(cmd, timeout=120)
+                self.ctx.log(f"$ ssh: {cmd}")
+                for ln in ((res.get("out") or "") + (res.get("err") or "")
+                           ).splitlines():
+                    self.ctx.log(ln)
+                self.ctx.log(f"exit {res.get('code')}")
+            except Exception as exc:
+                self._flash(f"{self.L('error')}: remote: {exc}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def remote_open_shell(self, e=None) -> None:
+        """Feed the terminal panel with a live-ish remote shell: commands
+        typed in the terminal input run over SSH (one-shot per line)."""
+        if not self.ctx.remote:
+            return
+        self.open_bottom("terminal")
+        self.ctx.log(f"ssh shell: {self.ctx.remote_name} "
+                     f"(commands run on host, one per line)")
+        self._term_target = "remote"
+
+    def remote_show_explorer(self) -> None:
+        """Point the explorer at the remote root (SFTP tree already
+        active after connect) — the real 'browse remote files' step."""
+        if not self.ctx.remote:
+            return
+        if self._phone():
+            self.close_side_sheet()
+        self.render_sidebar("explorer")
+        self.set_status(f"remote explorer: {self.ctx.remote.remote_root}")
 
     def remote_add(self, e=None) -> None:
         async def go():
@@ -1204,21 +1353,26 @@ class TakUI:
         def worker():
             try:
                 self.ctx.open_remote(profile)
-                self.ctx.log("remote connected")
+                self.ctx.log("remote connected — workspace is now remote "
+                             "(SFTP browse/edit/save, ssh run)")
                 self.render_sidebar("remote")
+                self.render_sidebar("explorer")
+                self._flash(f"connected {self.ctx.remote_name} — "
+                            "explorer shows remote files")
             except Exception as exc:
-                self.ctx.log(f"remote: {exc}")
+                self._flash(f"{self.L('error')}: connect failed: {exc}")
+                self.ctx.log(f"remote connect: {exc}")
         threading.Thread(target=worker, daemon=True).start()
 
     def remote_disconnect(self) -> None:
-        if self.ctx.remote:
-            try:
-                self.ctx.remote.close()
-            except Exception:
-                pass
-        self.ctx.remote = None
-        self.ctx.remote_name = None
+        try:
+            self.ctx.close_remote()
+        except Exception as exc:
+            self.ctx.log(f"remote close: {exc}")
+        self._term_target = "local"
         self.render_sidebar("remote")
+        self.render_sidebar("explorer")
+        self._flash("back to local workspace")
 
     def remote_remove(self, name: str) -> None:
         self.ctx.settings.del_remote_host(name)
@@ -1270,13 +1424,18 @@ class TakUI:
 
     def ext_search(self, e=None) -> None:
         q = (getattr(self, "ext_query", None) and self.ext_query.value) or ""
+        if not q.strip():
+            return
         def worker():
             try:
                 self._ext_results = self.ctx.extensions.search(q)
                 if not self._ext_results:
-                    self.ctx.log("no extensions found (offline?)")
+                    self._flash("no extensions matched — try a shorter query")
             except Exception as exc:
-                self.ctx.log(f"search: {exc}")
+                # distinguish network failure from 'no results' so the user
+                # knows WHICH problem they have
+                self._flash(f"{self.L('error')}: marketplace unreachable "
+                            f"({exc.__class__.__name__})")
             self.render_sidebar("extensions")
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1286,9 +1445,14 @@ class TakUI:
                 self.ctx.log(self.L("downloading", name=ext_id))
                 ext = self.ctx.extensions.install(ext_id)
                 if ext:
+                    self._flash(f"installed {ext_id}")
                     self.ctx.publish_event({"type": "theme"})
+                else:
+                    self._flash(f"{self.L('error')}: install failed "
+                                f"(download error) {ext_id}")
             except Exception as exc:
-                self.ctx.log(f"install: {exc}")
+                self._flash(f"{self.L('error')}: "
+                            f"{exc.__class__.__name__}: {exc}")
             self.render_sidebar("extensions")
         threading.Thread(target=worker, daemon=True).start()
 

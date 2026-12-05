@@ -7,9 +7,10 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import shlex
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
 
 from .core.events import (
@@ -133,6 +134,7 @@ class AppContext:
 
     # ------------------------------------------------------------- workspace
     def open_workspace(self, root: str) -> None:
+        from .core.platform import is_scoped_storage
         self.tree = LocalTree(root)
         self.workspace_root = str(Path(root).resolve())
         self.docs = DocumentStore(self.tree)
@@ -140,15 +142,55 @@ class AppContext:
         self.remote = None
         self.remote_name = None
         self.settings.add_recent_workspace(self.workspace_root)
-        self.status(f"workspace: {Path(self.workspace_root).name}")
+        if is_scoped_storage(self.workspace_root):
+            # shared storage: verify we can actually CREATE files there;
+            # if not, say so once, loudly (writes will EPERM later).
+            try:
+                probe = Path(self.workspace_root) / ".takide-write-probe"
+                probe.write_bytes(b"")
+                probe.unlink()
+                self.status(f"workspace: {Path(self.workspace_root).name}"
+                            " (shared storage, limited writes)")
+            except Exception as exc:
+                self.log(f"scoped storage not writable: {exc}")
+                self.status("⚠ shared storage is read-only here — "
+                            "use a workspace under app storage "
+                            "(default projects dir)")
+        else:
+            self.status(f"workspace: {Path(self.workspace_root).name}")
 
     def open_remote(self, profile: dict) -> None:
+        """Connect an SSH host AND make it the active workspace tree, so the
+        explorer, open_doc/save and run all work against the remote host
+        (SFTP-backed). This is the 'real functionality after connection':
+        previously connecting did nothing visible beyond a status line."""
         rt = RemoteTree(profile)
         rt.connect()
         self.remote = rt
         self.remote_name = profile.get("name", profile.get("host", "remote"))
+        # swap the ACTIVE tree to the remote: explorer + docs now operate
+        # over SFTP; open_doc(path) reads remote files, save writes back.
+        self.tree = rt
+        self.workspace_root = rt.remote_root
+        self.docs = DocumentStore(rt)
+        self.git = None           # no local git object for remote roots
         self.serverctl = ServerControl(rt)
         self.status(f"remote: {self.remote_name} ({rt.remote_root})")
+        self.log(f"remote workspace active: {rt.remote_root}")
+
+    def close_remote(self) -> None:
+        """Drop the remote session and fall back to local workspace."""
+        if self.remote:
+            try:
+                self.remote.close()
+            except Exception:
+                pass
+        self.remote = None
+        self.remote_name = None
+        last = self.settings.get("recent_workspaces", [])
+        if last and Path(last[0]).is_dir():
+            self.open_workspace(last[0])
+        self.status("remote closed — local workspace active")
 
     # ------------------------------------------------------------------ run
     def run_file(self, path: str, cb: Optional[Callable[[str], None]] = None
@@ -156,6 +198,10 @@ class AppContext:
         """Run a file: ensure runtime, build command, execute (local or via
         Termux agent on Android). Returns a result dict."""
         from .workspace.languages import runtime_for
+        # remote workspace: execute over SSH instead of locally
+        if self.remote is not None and self.tree is not None \
+                and self.tree.scheme == "ssh":
+            return self._run_remote(path, cb)
         rid = runtime_for(path)
         if not rid:
             return {"ok": False, "error": f"no runtime for {path}"}
@@ -167,6 +213,37 @@ class AppContext:
                     "prompt": tr("runtime_install_prompt", self.lang(),
                                  name=rt.name)}
         return self._exec_runtime(rt, path, cb)
+
+    def _run_remote(self, path: str, cb) -> dict:
+        """Execute the active remote file on the SSH host with its own
+        interpreter (python3/node/… resolved on the host itself)."""
+        from .workspace.languages import runtime_for
+        rid = runtime_for(path)
+        tpl = {"python": "python3", "node": "node", "php": "php",
+               "ruby": "ruby", "lua": "lua", "perl": "perl",
+               "bash": "bash", "golang": "go run", "rust": "rustc -O"}
+        interp = tpl.get(rid or "", "")
+        if not interp:
+            return {"ok": False,
+                    "error": f"cannot run {rid or 'this'} files remotely yet"}
+        name = PurePosixPath(path).name if "/" in path else path
+        remote_path = path if path.startswith("/") else \
+            f"{self.remote.remote_root.rstrip('/')}/{path}"
+        cmd = f"{interp} {shlex.quote(remote_path)}"
+        self.log(f"ssh: {cmd}")
+        bus.publish(EV_RUN_STARTED, command=cmd, file=remote_path)
+        try:
+            res = self.remote.run(cmd, workdir=str(
+                PurePosixPath(remote_path).parent))
+        except Exception as exc:
+            self.log(f"remote run error: {exc}")
+            return {"ok": False, "error": str(exc)}
+        for ln in ((res.get("out") or "") + (res.get("err") or "")).splitlines():
+            self._emit_run_line(ln, cb)
+        self.log(f"exit {res.get('code')}")
+        bus.publish(EV_RUN_FINISHED, code=res.get("code"))
+        return {"ok": res.get("code") == 0, "via": "ssh",
+                "code": res.get("code")}
 
     def _exec_runtime(self, rt, path: str, cb) -> dict:
         info = self.runtimes.build_run_command(rt, path)
@@ -209,15 +286,57 @@ class AppContext:
                 pass
 
     def install_runtime(self, rid: str) -> dict:
+        """Install a runtime toolchain. Honest result: ok/via/output, and
+        ok=False with a REAL reason when nothing could run — the old code
+        swallowed 'pkg: not found' inside subprocess and reported success,
+        which is exactly why downloads 'didn't work' with no message."""
         rt = RUNTIME_BY_ID.get(rid)
         if rt is None:
             return {"ok": False, "error": "unknown runtime"}
         if self.termux.available and self.termux.is_agent_up():
             out = self.termux.pkg_install(
                 rt.termux_pkg or rt.apt_pkg or [])
+            if out is None:
+                return {"ok": False,
+                        "error": "Termux agent did not answer; install the "
+                                 "agent from the Terminal panel first"}
             return {"ok": True, "via": "termux", "output": out}
-        out = self.runtimes.install(rt)
+        # no agent: on Android, `pkg` does not exist inside the app sandbox
+        from .core.platform import is_android
+        if is_android():
+            return {
+                "ok": False,
+                "error": ("no Termux agent — Android builds can't run pkg "
+                          "directly. Install Termux + its agent (Terminal "
+                          "panel → install agent), or run the file via the "
+                          "remote SSH host."),
+            }
+        try:
+            out = self.runtimes.install(rt)
+        except FileNotFoundError as exc:
+            return {"ok": False,
+                    "error": f"installer not available: {exc}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if out is None:
+            return {"ok": False,
+                    "error": "no automatic installer on this platform; see "
+                             f"{rt.url}"}
         return {"ok": True, "via": "local", "output": out}
+
+    def net_check(self) -> dict:
+        """One-shot connectivity + market probe for startup diagnostics."""
+        import requests
+        out = {"internet": False, "openvsx": False, "pypi": False}
+        for name, url in (("internet", "https://www.google.com/generate_204"),
+                          ("openvsx", "https://open-vsx.org/api/-/search?query=py&size=1"),
+                          ("pypi", "https://pypi.org/pypi/json")):
+            try:
+                requests.get(url, timeout=6)
+                out[name if name != "internet" else "internet"] = True
+            except Exception:
+                pass
+        return out
 
     def lang(self) -> str:
         return self.settings.get("ui_language", "en") or "en"

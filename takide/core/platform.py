@@ -52,14 +52,46 @@ def termux_apps_dir() -> Path | None:
     return None
 
 
+def is_scoped_storage(path: str | Path) -> bool:
+    """True when `path` is Android shared/scoped storage (sdcard paths).
+
+    On Android 11+ a non-system app cannot create/rename arbitrary files
+    there without MANAGE_EXTERNAL_STORAGE ("All files access"); writes
+    come back as EPERM "Operation not permitted" even though the
+    directory lists fine. The UI uses this to steer the user to
+    app-private storage (or warn loudly when they insist).
+    """
+    s = str(path)
+    return s.startswith("/storage/emulated") or s.startswith("/sdcard") \
+        or s.startswith("/storage/self/primary") or s.startswith("/mnt/media_rw")
+
+
 def default_workspace_root() -> Path:
-    """Where new projects/workspaces live on this device."""
+    """Where new projects/workspaces live on this device.
+
+    Android: prefer app-private storage — HOME under the app's own
+    /data/data dir (set by serious_python) or the app documents dir both
+    write fine. /storage/emulated/0 (shared storage) can NOT create
+    files without All-files-access, which is exactly the EPERM the
+    user hit on 'untitled.py.takide-tmp'; it is only a last resort.
+    """
     if is_android():
-        home = os.environ.get("HOME") or "/data/data/com.termux/files/home"
-        cand = Path(home) / "projects"
+        # 1) app-private home (serious_python sets HOME)
+        home = os.environ.get("HOME")
+        if home and "/data/data" in home:
+            cand = Path(home) / "projects"
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                return cand
+            except Exception:
+                pass
+        # 2) public sdcard projects dir — readable, and usually writable
+        #    for app-created files, but NOT for new files without
+        #    All-files-access; callers warn via is_scoped_storage().
+        sd = Path("/storage/emulated/0/TakIDE")
         try:
-            cand.mkdir(parents=True, exist_ok=True)
-            return cand
+            sd.mkdir(parents=True, exist_ok=True)
+            return sd
         except Exception:
             return Path("/data/local/tmp/takide")
     home = Path.home()
