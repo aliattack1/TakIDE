@@ -193,6 +193,24 @@ class AppContext:
         self.open_workspace(str(dst))
         return str(dst)
 
+    def probe_workspace_writable(self) -> bool:
+        """Create+delete a probe file to test whether the active
+        workspace accepts new files RIGHT NOW (i.e. after the user
+        granted All-files access outside the app). Also refreshes
+        shared_storage_writable so the UI stops offering migration."""
+        if not self.workspace_root:
+            return False
+        try:
+            probe = Path(self.workspace_root) / ".takide-write-probe"
+            probe.write_bytes(b"")
+            probe.unlink()
+            self.shared_storage_writable = True
+            return True
+        except Exception as exc:
+            self.log(f"probe: {exc}")
+            self.shared_storage_writable = False
+            return False
+
     def open_remote(self, profile: dict) -> None:
         """Connect an SSH host AND make it the active workspace tree, so the
         explorer, open_doc/save and run all work against the remote host

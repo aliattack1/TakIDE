@@ -1254,15 +1254,24 @@ class TakUI:
 
         async def grant(e=None):
             close()
-            # open the Android "All files access" screen for THIS app.
-            # Manifest already declares MANAGE_EXTERNAL_STORAGE; only the
-            # user toggle is missing. package: URI + external mode.
+            # Try to open the system "All files access" screen for THIS
+            # app. The package: URI is delegated to Android as a plain
+            # ACTION_VIEW — many OEM builds (Xiaomi/Samsung/…) resolve
+            # nothing for it, so the launch can fail silently. We try it
+            # anyway, then ALWAYS show the manual path dialog so the user
+            # is never stuck with no feedback and no next step.
+            launched = False
             try:
                 await self.ctx.url_launcher.launch_url(
                     "package:com.takide",
                     mode=ft.LaunchMode.EXTERNAL_APPLICATION)
+                launched = True
             except Exception as exc:
-                self._flash(f"open settings failed: {exc}")
+                self.ctx.log(f"all-files launch: {exc}")
+            # manual dialog is ALWAYS useful: on ROMs where the launch
+            # worked it confirms the toggle name (varies by OEM), and
+            # it carries the retry-after-grant action.
+            self._show_all_files_manual(launched)
 
         dlg = ft.AlertDialog(
             title=ft.Text(self.L("error") + " — shared storage"),
@@ -1288,6 +1297,69 @@ class TakUI:
         except Exception as exc:
             self._migration_dlg_open = False
             self.ctx.log(f"migration dialog: {exc}")
+
+    def _show_all_files_manual(self, attempted_launch: bool = False) -> None:
+        """Manual fallback for granting All files access.
+
+        Shown after tapping 'Grant all-files access': the automatic
+        package: deep link works only on some Android builds (AOSP-ish),
+        and silently does nothing on many OEM ROMs — the user reported
+        'no dialog opens'. This dialog ALWAYS gives the exact manual
+        path, plus a retry that re-probes writes so the workspace
+        unblocks without restarting the app."""
+        from ..core.platform import is_android
+
+        def close(e=None):
+            try:
+                self.page.pop_dialog()
+            except Exception:
+                pass
+
+        def retry(e=None):
+            close()
+
+            def worker():
+                # re-probe: can we create a file in the workspace now?
+                ok = self.ctx.probe_workspace_writable()
+                if ok:
+                    self._flash("all-files access active — writes OK")
+                    self.render_sidebar("explorer")
+                else:
+                    self._flash("still read-only — check the toggle")
+            threading.Thread(target=worker, daemon=True).start()
+
+        intro = ("If the settings screen did not open automatically, "
+                 "follow these steps:") if attempted_launch else \
+                ("Open system settings and follow these steps:")
+        dlg = ft.AlertDialog(
+            title=ft.Text("Grant All files access"),
+            content=ft.Column([
+                ft.Text(intro, size=12, color=T("text_meta")),
+                ft.Text("1. Open Android System Settings", size=13,
+                        color=T("text_main")),
+                ft.Text("2. Apps → TakIDE", size=13,
+                        color=T("text_main")),
+                ft.Text("3. Permissions (or 'App permissions')",
+                        size=13, color=T("text_main")),
+                ft.Text("4. 'Files and media' → 'Allow management of "
+                        "all files'  (on some ROMs: 'All files access')",
+                        size=13, color=T("text_main")),
+                ft.Text("5. Return to TakIDE and tap 'Granted — retry'",
+                        size=13, color=T("text_main")),
+                ft.Text("Tip: the 'Migrate to app storage' button in the "
+                        "previous dialog works without any permission.",
+                        size=11, color=T("text_meta")),
+            ], tight=True, spacing=6, scroll=ft.ScrollMode.AUTO),
+            actions=[
+                ft.FilledButton("Granted — retry", on_click=retry),
+                ft.TextButton(self.L("cancel"), on_click=close),
+            ],
+            on_dismiss=close,
+        )
+        try:
+            self.page.show_dialog(dlg)
+        except Exception as exc:
+            self.ctx.log(f"all-files manual dialog: {exc}")
 
     def _skeleton_rows(self, n: int = 5) -> list[ft.Control]:
         """Skeleton placeholder rows (perceived-speed research: users judge
