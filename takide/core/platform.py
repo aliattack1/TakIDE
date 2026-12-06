@@ -20,6 +20,16 @@ except Exception:  # pragma: no cover
 ANDROID = sys.platform == "linux" and "ANDROID_ROOT" in os.environ \
     or os.path.exists("/system/bin/link64") or os.path.exists("/data/data/com.termux")
 
+# The applicationId of the built APK. flet derives it from pyproject's
+# [tool.flet] org + project name (org="com.takide", project="TakIDE" →
+# com.takide.takide — case-folded and joined with another dot). This is
+# what Android Settings shows the app under, and the ONLY valid value
+# for package:<id> deep links such as the all-files-access settings
+# screen; a wrong id opens a dead settings page with no toggle.
+# (Myket store listing uses a different id, com.takide.app — see
+# integrations/myket.py.)
+APP_ID = "com.takide.takide"
+
 
 def is_android() -> bool:
     return ANDROID

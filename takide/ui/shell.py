@@ -1274,16 +1274,20 @@ class TakUI:
 
         async def grant(e=None):
             close()
-            # Try to open the system "All files access" screen for THIS
-            # app. The package: URI is delegated to Android as a plain
-            # ACTION_VIEW — many OEM builds (Xiaomi/Samsung/…) resolve
-            # nothing for it, so the launch can fail silently. We try it
-            # anyway, then ALWAYS show the manual path dialog so the user
-            # is never stuck with no feedback and no next step.
+            # Open the system "All files access" screen for THIS app via
+            # the package:<applicationId> URI. The id MUST be the real
+            # applicationId of the built APK (com.takide.takide — flet
+            # derives it from pyproject's org="com.takide" + project
+            # "TakIDE"); launching package:com.takide (a nonexistent
+            # package) opened a dead settings page: no app, no toggle.
+            # OEM ROMs (Xiaomi/Samsung/…) often resolve nothing for the
+            # package: URI even with the right id, so the manual path
+            # dialog ALWAYS follows as a fallback.
+            from ..core.platform import APP_ID
             launched = False
             try:
                 await self.ctx.url_launcher.launch_url(
-                    "package:com.takide",
+                    f"package:{APP_ID}",
                     mode=ft.LaunchMode.EXTERNAL_APPLICATION)
                 launched = True
             except Exception as exc:
@@ -1379,15 +1383,20 @@ class TakUI:
                 ft.Text(intro, size=12, color=T("text_meta")),
                 ft.Text("1. Open Android System Settings", size=13,
                         color=T("text_main")),
-                ft.Text("2. Apps → TakIDE", size=13,
-                        color=T("text_main")),
-                ft.Text("3. Permissions (or 'App permissions')",
+                ft.Text("2. Apps → Special app access → All files access",
                         size=13, color=T("text_main")),
-                ft.Text("4. 'Files and media' → 'Allow management of "
-                        "all files'  (on some ROMs: 'All files access')",
+                ft.Text("3. Find TakIDE in the list and tap it", size=13,
+                        color=T("text_main")),
+                ft.Text("4. Turn ON 'Allow management of all files' "
+                        "(on some ROMs: 'Allow access to manage all files')",
                         size=13, color=T("text_main")),
                 ft.Text("5. Return to TakIDE and tap 'Granted — retry'",
                         size=13, color=T("text_main")),
+                ft.Text("Alternative route: Settings → Apps → TakIDE → "
+                        "Permissions → 'Files and media' → 'Allow management "
+                        "of all files'. (Names vary by ROM; the 'Special app "
+                        "access' route above exists on Android 11+.)",
+                        size=11, color=T("text_meta")),
                 ft.Text("Tip: the 'Migrate to app storage' button in the "
                         "previous dialog works without any permission.",
                         size=11, color=T("text_meta")),
