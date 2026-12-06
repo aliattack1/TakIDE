@@ -95,10 +95,12 @@ packages = [
 # migration dialog's 'Grant all-files access' button opens this app's
 # page in system settings via "package:com.takide" — Android 11+
 # requires declaring the VIEW intent for the package scheme, or the
-# launch silently fails (can_launch_url returns false).
+# launch silently fails (can_launch_url returns false). Schema note:
+# scheme lives INSIDE a data inline-table (a top-level scheme key makes
+# `flet build apk` die with "Invalid ...queries.intent[1].scheme").
 [[tool.flet.android.queries.intent]]
 action = "com.termux.RUN_COMMAND"
 
 [[tool.flet.android.queries.intent]]
 action = "android.intent.action.VIEW"
-scheme = "package"
+data = { scheme = "package" }
