@@ -1232,13 +1232,33 @@ class TakUI:
         if getattr(self, "_migration_dlg_open", False):
             return
         self._migration_dlg_open = True
+        # remember what the user was doing, so a successful grant-and-retry
+        # can auto-complete the blocked action (new file) instead of
+        # leaving them to start over
+        self._grant_where = where
+
+        # Idempotent close. Flet's pop_dialog() only sets open=False;
+        # the dialog is REMOVED from the stack ~300ms later when the exit
+        # animation finishes — that late removal fires on_dismiss. If
+        # on_dismiss also popped, the pop targets the topmost OPEN dialog
+        # and kills whatever opened on top (the all-files manual dialog
+        # flashed shut in <1s on device for exactly this reason).
+        state = {"popped": False}
 
         def close(e=None):
+            if state["popped"]:
+                return
+            state["popped"] = True
             self._migration_dlg_open = False
             try:
                 self.page.pop_dialog()
             except Exception:
                 pass
+
+        def dismissed(e=None):
+            # framework already removed this dialog — NEVER pop here
+            state["popped"] = True
+            self._migration_dlg_open = False
 
         def migrate(e=None):
             close()
@@ -1290,7 +1310,7 @@ class TakUI:
                 ft.TextButton("Grant all-files access", on_click=grant),
                 ft.TextButton(self.L("cancel"), on_click=close),
             ],
-            on_dismiss=close,
+            on_dismiss=dismissed,   # framework removed it; no pop here
         )
         try:
             self.page.show_dialog(dlg)
@@ -1309,11 +1329,26 @@ class TakUI:
         unblocks without restarting the app."""
         from ..core.platform import is_android
 
+        # suppress re-entrant offers while this dialog is up: a stray
+        # EPERM (autosave etc.) must not stack a migration dialog on
+        # top of this one
+        self._migration_dlg_open = True
+        state = {"popped": False}
+
         def close(e=None):
+            if state["popped"]:
+                return
+            state["popped"] = True
+            self._migration_dlg_open = False
             try:
                 self.page.pop_dialog()
             except Exception:
                 pass
+
+        def dismissed(e=None):
+            # framework already removed this dialog — never pop here
+            state["popped"] = True
+            self._migration_dlg_open = False
 
         def retry(e=None):
             close()
@@ -1324,6 +1359,13 @@ class TakUI:
                 if ok:
                     self._flash("all-files access active — writes OK")
                     self.render_sidebar("explorer")
+                    # auto-complete the action that was blocked when the
+                    # permission error hit (new file creation): the user
+                    # just spent minutes in settings — don't make them
+                    # start over and tap "New file" again
+                    where = getattr(self, "_grant_where", "")
+                    if where == "new_file":
+                        self.new_file()
                 else:
                     self._flash("still read-only — check the toggle")
             threading.Thread(target=worker, daemon=True).start()
@@ -1354,7 +1396,7 @@ class TakUI:
                 ft.FilledButton("Granted — retry", on_click=retry),
                 ft.TextButton(self.L("cancel"), on_click=close),
             ],
-            on_dismiss=close,
+            on_dismiss=dismissed,   # framework removed it; no pop here
         )
         try:
             self.page.show_dialog(dlg)
