@@ -47,6 +47,10 @@ class AppContext:
         self.git: Optional[GitRepo] = None
         self.remote: Optional[RemoteTree] = None
         self.remote_name: Optional[str] = None
+        # set by open_workspace(): False when the active workspace sits in
+        # Android shared storage AND fails the write probe — the UI offers
+        # migration to app storage in that state (EPERM on file create).
+        self.shared_storage_writable: bool = True
 
         self.runtimes = RuntimeManager(on_log=self.log, settings=self.settings)
         self.termux = TermuxBridge(
@@ -144,20 +148,50 @@ class AppContext:
         self.settings.add_recent_workspace(self.workspace_root)
         if is_scoped_storage(self.workspace_root):
             # shared storage: verify we can actually CREATE files there;
-            # if not, say so once, loudly (writes will EPERM later).
+            # if not, remember it so the UI can OFFER migration (the old
+            # behavior only set a status-line message that scrolled away —
+            # the user then hit EPERM on new-file with no way forward).
             try:
                 probe = Path(self.workspace_root) / ".takide-write-probe"
                 probe.write_bytes(b"")
                 probe.unlink()
+                self.shared_storage_writable = True
                 self.status(f"workspace: {Path(self.workspace_root).name}"
                             " (shared storage, limited writes)")
             except Exception as exc:
+                self.shared_storage_writable = False
                 self.log(f"scoped storage not writable: {exc}")
                 self.status("⚠ shared storage is read-only here — "
-                            "use a workspace under app storage "
-                            "(default projects dir)")
+                            "migrate to app storage (see dialog)")
+                bus.publish(EV_STATUS, message="read-only workspace")
         else:
+            self.shared_storage_writable = True
             self.status(f"workspace: {Path(self.workspace_root).name}")
+
+    def migrate_workspace_to_app_storage(self) -> Optional[str]:
+        """Copy the whole shared-storage workspace into app-private
+        storage and make it the active workspace. Returns the new root
+        (None on failure). This is the EPERM fix: app dirs need no
+        permissions, so file creation always works after migration."""
+        from .core.platform import default_workspace_root
+        if not self.workspace_root:
+            return None
+        src = Path(self.workspace_root)
+        dst_root = default_workspace_root()
+        dst = dst_root / f"{src.name}-migrated"
+        try:
+            if dst.exists():
+                # keep any earlier migration, make this one unique
+                dst = dst_root / f"{src.name}-migrated-{int(time.time())}"
+            import shutil
+            shutil.copytree(src, dst,
+                            ignore=shutil.ignore_patterns(
+                                ".takide-write-probe", "*.takide-tmp"))
+        except Exception as exc:
+            self.log(f"migration failed: {exc}")
+            return None
+        self.open_workspace(str(dst))
+        return str(dst)
 
     def open_remote(self, profile: dict) -> None:
         """Connect an SSH host AND make it the active workspace tree, so the

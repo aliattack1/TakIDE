@@ -60,6 +60,21 @@
   #previewWrap { position:relative; display:none; height:100%; }
   /* workspace picker (empty state): 48px rows, roomy hit areas */
   #wsPicker div[data-path] { font-size:15px !important; padding:12px 20px !important; }
+  /* LIGHT MODE: chrome mirrors the flet shell's light tokens (bg tabs
+     #f3f3f3, editor #fff, bar #f8f8f8; text #333/#6f6f6f all >=4.5:1).
+     body.light is toggled by applyThemeMeta on the 'theme' event and on
+     the stTheme chip, so the editor page follows settings instantly. */
+  body.light, body.light #tabs { background:#f3f3f3; }
+  body.light .tab { color:#333333; border-right-color:#e0e0e0; }
+  body.light .tab.active { background:#ffffff; color:#1f1f1f;
+    border-bottom-color:#007acc; }
+  body.light #keybar { background:#ececec; border-top-color:#e0e0e0; }
+  body.light .kb { background:#ffffff; color:#1f1f1f; border-color:#c8c8c8; }
+  body.light .kb:active { background:#cfe6ff; }
+  body.light #status { background:#f8f8f8; color:#333333; }
+  body.light .sb { color:#333333; }
+  body.light .toast { background:#333333ee; color:#f5f5f5; }
+  body.light #loading { color:#6f6f6f; background:#ffffff; }
 </style>
 </head>
 <body>
@@ -366,6 +381,10 @@ function applyThemeMeta(themeName, dark) {
   extThemeName = themeName || null;
   const want = darkMode ? "takide-dark" : "takide-light";
   if (monacoReady) monaco.editor.setTheme(want);
+  // whole-page chrome follows the mode too: tabs/keybar/status keep
+  // hardcoded dark colors in CSS; a body class flips them to light
+  // equivalents (the 'light theme not light at all places' report).
+  document.body.classList.toggle("light", !darkMode);
   const pv = document.getElementById("preview");
   if (pv) pv.className = darkMode ? "dark" : "";
   document.getElementById("stTheme").textContent = themeName || (darkMode ? "dark" : "light");

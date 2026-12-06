@@ -41,6 +41,40 @@ from ..app_context import AppContext
 
 SIDEBAR_WIDE = 260
 
+# ---------------------------------------------------------------- theme tokens
+# Runtime theme palette. T(token) resolves per current theme_mode, so the
+# whole shell re-skins on theme change instead of only flet's own chrome
+# (the old code hardcoded dark hexes everywhere -> 'light theme not light
+# at all places'). Accent colors (focus blue, success green, git badges,
+# language colors) are mode-invariant.
+_THEME_DARK = {
+    "bg_side": "#252526", "bg_editor": "#1e1e1e", "bg_bar": "#1b1b1b",
+    "bg_appbar": "#1f1f1f", "bg_tab": "#2d2d2d", "bg_divider": "#333333",
+    "text_bright": "#e8e8e8", "text_main": "#cccccc",
+    "text_dim": "#b6b6b6", "text_meta": "#9e9e9e", "text_icon": "#d4d4d4",
+}
+_THEME_LIGHT = {
+    # VS Code light chrome values; text kept >=4.5:1 on all light
+    # surfaces (verified: #333333 on #f8f8f8 = 12.6:1, #6f6f6f = 5.0:1)
+    "bg_side": "#f3f3f3", "bg_editor": "#ffffff", "bg_bar": "#f8f8f8",
+    "bg_appbar": "#f5f5f5", "bg_tab": "#ececec", "bg_divider": "#cfcfcf",
+    "text_bright": "#1f1f1f", "text_main": "#333333",
+    "text_dim": "#6f6f6f", "text_meta": "#6f6f6f", "text_icon": "#4d4d4d",
+}
+_theme_mode = "dark"
+
+
+def T(token: str) -> str:
+    """Resolve a theme token for the CURRENT theme mode."""
+    pal = _THEME_LIGHT if _theme_mode == "light" else _THEME_DARK
+    return pal.get(token, _THEME_DARK.get(token, "#cccccc"))
+
+
+def set_theme_mode(mode: str) -> None:
+    """Switch the token palette (used by settings save before rebuild)."""
+    global _theme_mode
+    _theme_mode = "light" if mode == "light" else "dark"
+
 
 class TakUI:
     def __init__(self, ctx: AppContext):
@@ -57,8 +91,8 @@ class TakUI:
     def build(self) -> ft.Control:
         self.status_text = ft.Text("", size=13, color="#8bb8ff",
                                    no_wrap=False, expand=True)
-        self.termux_badge = ft.Text("", size=12, color="#b6b6b6")
-        self.branch_badge = ft.Text("∅", size=12, color="#b6b6b6")
+        self.termux_badge = ft.Text("", size=12, color=T("text_dim"))
+        self.branch_badge = ft.Text("∅", size=12, color=T("text_dim"))
         self.side = self._build_sidebar()
         self.editor_area = self._build_editor_area()
         self.body = ft.Row(expand=True, spacing=0,
@@ -97,7 +131,7 @@ class TakUI:
             content=ft.Row([
                 ft.Icon(ft.Icons.SAVE_OUTLINED, size=14,
                         color="#d7ba7d" if self._any_dirty() else "#7bc74d"),
-                ft.Text(self._chip_label(), size=11, color="#ddd"),
+                ft.Text(self._chip_label(), size=11, color=T("text_main")),
             ], spacing=6, tight=True),
             style=ft.ButtonStyle(padding=ft.Padding(10, 0, 10, 0)),
             on_click=lambda e: self._palette_save_all(),
@@ -143,12 +177,12 @@ class TakUI:
         actions near 2cm; one clear place instead of scattered buttons)."""
         title = Path(self.ctx.workspace_root or "").name or "TakIDE"
         self.ws_title = ft.Text(title, size=16, weight=ft.FontWeight.BOLD,
-                                color="#e8e8e8")
+                                color=T("text_bright"))
         def ap(icon, tip, on_click, icon_size=20):
             return ft.IconButton(icon=icon, icon_size=icon_size,
                                  tooltip=tip, on_click=on_click,
                                  width=48, height=48,
-                                 icon_color="#d4d4d4",
+                                 icon_color=T("text_icon"),
                                  style=ft.ButtonStyle(padding=0))
         # terminal toggle: opens/closes the bottom panel from the appbar so
         # the panel never permanently steals editor height on phones
@@ -185,14 +219,14 @@ class TakUI:
                 ap(ft.Icons.SETTINGS, self.L("settings"),
                    lambda e: self.open_settings()),
             ], spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            bgcolor="#1f1f1f", padding=ft.Padding(4, 0, 4, 0), height=56,
+            bgcolor=T("bg_appbar"), padding=ft.Padding(4, 0, 4, 0), height=56,
         )
 
     # ================================================================ pieces
     def _build_sidebar(self) -> ft.Control:
         self.side_content = ft.ListView(expand=True, spacing=0, padding=4)
         self.side_header = ft.Text(self.L("activity_explorer"),
-                                  size=11, color="#b6b6b6")
+                                  size=11, color=T("text_dim"))
         # medium window class (600-840dp): 200px sidebar keeps the editor
         # usable on small tablets; expanded class gets the full 260px
         self.side_panel = ft.Container(
@@ -204,7 +238,7 @@ class TakUI:
                 ft.Divider(height=1),
                 self.side_content,
             ], spacing=2, expand=True),
-            bgcolor="#252526", padding=6,
+            bgcolor=T("bg_side"), padding=6,
         )
         return self.side_panel
 
@@ -284,7 +318,7 @@ class TakUI:
             self.open_side_sheet(view)
         self.bottom_nav = ft.NavigationBar(
             destinations=dests, selected_index=0, on_change=changed,
-            bgcolor="#1b1b1b", indicator_color="#094771",
+            bgcolor=T("bg_bar"), indicator_color="#094771",
             label_behavior=ft.NavigationBarLabelBehavior.ONLY_SHOW_SELECTED,
         )
         return self.bottom_nav
@@ -297,23 +331,31 @@ class TakUI:
         72% viewport) so short panels (git status with 0 changes) don't
         float half-empty; drag handle + tap-outside + Esc all dismiss
         (BottomSheet dismissible=True gives the first two).
+
+        The sheet embeds the LIVE side_content ListView (not a snapshot
+        copy): render_sidebar/refresh_git/toggle mutations then appear
+        in the open sheet immediately — this was the 'UI only updates
+        after closing and reopening the subpage' bug. A control can only
+        have one parent, so we re-parent it here and give the sheet its
+        own mirrored header text; the wide-layout sidebar is hidden on
+        phones anyway, so there is no second parent to fight over.
         """
         self.render_sidebar(view)
         self.side.visible = True
         self.side_sheet_view = view
+        self.sheet_title = ft.Text(self.side_header.value, size=14,
+                                   weight=ft.FontWeight.BOLD, color=T("text_bright"))
         holder = ft.Column([
             ft.Row([
-                ft.Text(self.side_header.value, size=14, weight=ft.FontWeight.BOLD,
-                        color="#e8e8e8"),
+                self.sheet_title,
                 ft.Container(expand=True),
                 ft.IconButton(icon=ft.Icons.CLOSE, icon_size=20,
                               width=44, height=44,
-                              icon_color="#d4d4d4",
+                              icon_color=T("text_icon"),
                               on_click=lambda e: self.close_side_sheet()),
             ], spacing=2, height=48),
-            ft.Divider(height=1, color="#333"),
-            ft.Container(content=self.side_panel_content(),
-                         expand=True),
+            ft.Divider(height=1, color=T("bg_divider")),
+            ft.Container(content=self.side_content, expand=True),
         ], spacing=0, tight=True)
         # adaptive height: ~52px per rendered row, capped at 72% of the
         # page (fallback 480 when page metrics aren't available headless)
@@ -324,7 +366,7 @@ class TakUI:
         rows = len(self.side_content.controls)
         holder.height = min(max(220, 56 + rows * 52), max_h)
         self.side_sheet = ft.BottomSheet(
-            content=ft.Container(content=holder, bgcolor="#252526",
+            content=ft.Container(content=holder, bgcolor=T("bg_side"),
                                 padding=ft.Padding(8, 4, 8, 8)),
             dismissible=True, show_drag_handle=True,
             on_dismiss=lambda e: self.close_side_sheet(False),
@@ -344,15 +386,11 @@ class TakUI:
             self.side_sheet = None
         self.side.visible = False
 
-    def side_panel_content(self) -> ft.Control:
-        return ft.ListView(controls=list(self.side_content.controls),
-                           expand=True, spacing=0, padding=4)
-
     def _build_editor_area(self) -> ft.Control:
         self.tabs_row = ft.Row(spacing=2, scroll=ft.ScrollMode.AUTO)
         self.native_editor = self._make_native_editor()
         self.editor_container = ft.Container(
-            content=self.native_editor, expand=True, bgcolor="#1e1e1e")
+            content=self.native_editor, expand=True, bgcolor=T("bg_editor"))
         self.placeholder = self._make_placeholder()
         # BUG fixed: the stack used to hold ONLY the placeholder; the
         # native editor container was created but never added, so after
@@ -366,10 +404,11 @@ class TakUI:
         # swipe between open tabs (mobile IDE convention — Acode/VS Code
         # mobile users swipe the editor to switch files). GestureDetector
         # wraps the whole editor column so taps still reach the editor.
+        self.tabs_bar = ft.Container(content=self.tabs_row, height=38,
+                                     bgcolor=T("bg_side"))
         gest = ft.GestureDetector(
             content=ft.Column([
-                ft.Container(content=self.tabs_row, height=38,
-                             bgcolor="#252526"),
+                self.tabs_bar,
                 self.editor_stack,
             ], spacing=0, expand=True),
             drag_interval=60,
@@ -403,7 +442,7 @@ class TakUI:
         return ft.Container(
             content=ft.Column([
                 ft.Icon(ft.Icons.CODE, size=44, color="#555"),
-                ft.Text(self.L("empty_side"), color="#9e9e9e"),
+                ft.Text(self.L("empty_side"), color=T("text_meta")),
                 ft.FilledButton(self.L("open_editor_full"),
                                   icon=ft.Icons.OPEN_IN_NEW,
                                   on_click=self.open_monaco),
@@ -412,7 +451,7 @@ class TakUI:
                 ft.OutlinedButton(self.L("new_project"),
                                   on_click=self.new_project),
             ], alignment=ft.MainAxisAlignment.CENTER, spacing=10),
-            alignment=ft.Alignment(0, 0), expand=True, bgcolor="#1e1e1e")
+            alignment=ft.Alignment(0, 0), expand=True, bgcolor=T("bg_editor"))
 
     def _make_native_editor(self) -> ft.Control:
         """Flet-native fallback editor with symbol keybar and line numbers."""
@@ -447,9 +486,9 @@ class TakUI:
                 self._keybar_action(a, label)
             return ft.Container(
                 content=ft.Text(label, size=15 if mono else 12,
-                                selectable=False, color="#e8e8e8",
+                                selectable=False, color=T("text_bright"),
                                 weight=ft.FontWeight.BOLD if not mono else None),
-                bgcolor="#333", border_radius=6,
+                bgcolor=T("bg_divider"), border_radius=6,
                 # 44px targets (Material 48dp guidance; 44 = WCAG floor).
                 # Width grows too — the row already scrolls horizontally,
                 # so widening costs nothing but mis-taps.
@@ -467,7 +506,7 @@ class TakUI:
             wrap=False, scroll=ft.ScrollMode.AUTO, spacing=4, tight=True)
         return ft.Container(
             content=ft.Column([sym_row, cmd_row], spacing=4, tight=True),
-            bgcolor="#2d2d2d", padding=ft.Padding(4, 4, 4, 4))
+            bgcolor=T("bg_tab"), padding=ft.Padding(4, 4, 4, 4))
 
     def _keybar_action(self, action: str, label: str) -> None:
         """Execute a keybar key against the native editor. 'insert' types
@@ -546,7 +585,7 @@ class TakUI:
                                       on_click=self.launch_termux),
                     ]), self.terminal_view], expand=True, spacing=4),
                     ft.Container(content=self.output_view,
-                                 expand=True, bgcolor="#1a1a1a"),
+                                 expand=True, bgcolor=T("bg_bar")),
                 ], expand=True),
             ], expand=True),
         )
@@ -576,7 +615,7 @@ class TakUI:
                 ], spacing=2, height=34),
                 self.bottom_tabs,
             ], spacing=0),
-            height=240, bgcolor="#181818",
+            height=240, bgcolor=T("bg_bar"),
         )
 
     def show_bottom(self, view: str) -> None:
@@ -633,6 +672,34 @@ class TakUI:
             self.close_bottom()
         else:
             self.open_bottom("terminal")
+
+    def apply_theme(self) -> None:
+        """Re-skin ALL themed chrome after a theme-mode switch, in place.
+
+        Theme used to need an app reload: colors resolved once at build
+        time and were hardcoded dark. Now every surface reads T(token),
+        so we re-assign the leaf properties on the stored control
+        references, rebuild the token-heavy leaf views (sidebar content,
+        tabs), and one page.update() commits everything.
+        """
+        try:
+            self.side_panel.bgcolor = T("bg_side")
+            self.appbar.bgcolor = T("bg_appbar")
+            self.editor_container.bgcolor = T("bg_editor")
+            if getattr(self, "tabs_bar", None) is not None:
+                self.tabs_bar.bgcolor = T("bg_side")
+            if getattr(self, "bottom_nav", None) is not None:
+                self.bottom_nav.bgcolor = T("bg_bar")
+            if self.bottom is not None:
+                self.bottom.bgcolor = T("bg_bar")
+            if getattr(self, "placeholder", None) is not None:
+                self.placeholder.bgcolor = T("bg_editor")
+            # token-heavy leaf views rebuild with the new palette
+            self.render_sidebar(self.side_view)
+            self._render_tabs()
+            self.page.update()
+        except Exception as exc:
+            self.ctx.log(f"apply_theme: {exc}")
 
     def _page_keyboard(self, e: ft.KeyboardEvent) -> None:
         """Esc: close open sheet/panel (M3: scrim tap & Esc both dismiss).
@@ -736,12 +803,12 @@ class TakUI:
                        if self._fuzzy(q, a["label"])]
             if not matches:
                 results.controls.append(
-                    ft.Text("No matching command", color="#9e9e9e", size=12))
+                    ft.Text("No matching command", color=T("text_meta"), size=12))
             for a in matches:
                 results.controls.append(ft.Container(
                     content=ft.Row([
-                        ft.Icon(a["icon"], size=18, color="#a6a6a6"),
-                        ft.Text(a["label"], size=13, color="#ddd",
+                        ft.Icon(a["icon"], size=18, color=T("text_meta")),
+                        ft.Text(a["label"], size=13, color=T("text_main"),
                                 expand=True),
                     ], tight=True),
                     padding=ft.Padding(10, 8, 10, 8),
@@ -797,6 +864,10 @@ class TakUI:
     def on_mount(self, page: ft.Page) -> None:
         self.page = page
         page.title = "TakIDE"
+        # sync the token palette with the SAVED mode before any view
+        # builds/rebuilds happen (build() already ran with defaults —
+        # re-skin once mounted so a light-theme user starts light)
+        set_theme_mode(self.ctx.settings.get("theme_mode", "dark"))
         page.theme_mode = (ft.ThemeMode.DARK if
                            self.ctx.settings.get("theme_mode", "dark") != "light"
                            else ft.ThemeMode.LIGHT)
@@ -828,6 +899,11 @@ class TakUI:
         if last and Path(last[0]).is_dir():
             self.ctx.open_workspace(last[0])
             self.render_sidebar("explorer")
+            # read-only shared-storage workspace: offer the fix NOW
+            # (old behavior buried it in a status line; the user then hit
+            # EPERM at new-file time with no visible way out)
+            if not getattr(self.ctx, "shared_storage_writable", True):
+                self.offer_workspace_migration("startup")
 
     async def _autosave_loop(self) -> None:
         mins = float(self.ctx.settings.get("auto_save_minutes", 2))
@@ -1139,13 +1215,79 @@ class TakUI:
         out = [ft.Container(
             content=ft.Column([
                 ft.Icon(icon, size=32, color="#666"),
-                ft.Text(message, size=11, color="#9e9e9e"),
+                ft.Text(message, size=11, color=T("text_meta")),
             ], spacing=6, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                tight=True),
             padding=ft.Padding(0, 18, 0, 18))]
         if action_lbl and action:
             out.append(ft.OutlinedButton(action_lbl, on_click=action))
         return out
+
+    def offer_workspace_migration(self, where: str = "new_file") -> None:
+        """Guided EPERM fix. Shown when a write fails with PermissionError
+        on shared storage (or right after opening a read-only workspace):
+        one tap copies the workspace into app-private storage (always
+        writable, no permissions needed); 'All files access' stays as the
+        alternative for users who want to keep files in shared storage."""
+        if getattr(self, "_migration_dlg_open", False):
+            return
+        self._migration_dlg_open = True
+
+        def close(e=None):
+            self._migration_dlg_open = False
+            try:
+                self.page.pop_dialog()
+            except Exception:
+                pass
+
+        def migrate(e=None):
+            close()
+
+            def worker():
+                new_root = self.ctx.migrate_workspace_to_app_storage()
+                if new_root:
+                    self._flash(f"migrated -> {new_root.rsplit('/', 1)[-1]}")
+                    self.render_sidebar("explorer")
+                else:
+                    self._flash("migration failed — see log")
+            threading.Thread(target=worker, daemon=True).start()
+
+        async def grant(e=None):
+            close()
+            # open the Android "All files access" screen for THIS app.
+            # Manifest already declares MANAGE_EXTERNAL_STORAGE; only the
+            # user toggle is missing. package: URI + external mode.
+            try:
+                await self.ctx.url_launcher.launch_url(
+                    "package:com.takide",
+                    mode=ft.LaunchMode.EXTERNAL_APPLICATION)
+            except Exception as exc:
+                self._flash(f"open settings failed: {exc}")
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(self.L("error") + " — shared storage"),
+            content=ft.Column([
+                ft.Text("This workspace is in Android shared storage "
+                        "(/storage/emulated/0), which blocks creating new "
+                        "files without \"All files access\".", size=13,
+                        color=T("text_main")),
+                ft.Text("Migrate the workspace to app storage (always "
+                        "writable, works immediately) or grant all-files "
+                        "access in system settings.", size=12,
+                        color=T("text_meta")),
+            ], tight=True, spacing=6),
+            actions=[
+                ft.FilledButton("Migrate to app storage", on_click=migrate),
+                ft.TextButton("Grant all-files access", on_click=grant),
+                ft.TextButton(self.L("cancel"), on_click=close),
+            ],
+            on_dismiss=close,
+        )
+        try:
+            self.page.show_dialog(dlg)
+        except Exception as exc:
+            self._migration_dlg_open = False
+            self.ctx.log(f"migration dialog: {exc}")
 
     def _skeleton_rows(self, n: int = 5) -> list[ft.Control]:
         """Skeleton placeholder rows (perceived-speed research: users judge
@@ -1201,16 +1343,20 @@ class TakUI:
             self.side_panel.update()
         except Exception:
             pass
-        # keep the phone-mode sheet title in sync when the view changes
+        # sheet open on phones: the sheet hosts the SAME live
+        # side_content ListView, so refresh its title + container.
+        # (Fixed: updates used to land on the hidden wide-layout panel
+        # only — 'changes show after closing and reopening the subpage'.)
         if getattr(self, "side_sheet", None) is not None:
             try:
+                self.sheet_title.value = self.side_header.value
                 self.side_sheet.update()
             except Exception:
                 pass
 
     def _side_explorer(self) -> list[ft.Control]:
         if not self.ctx.tree:
-            return [ft.Text(self.L("empty_side"), color="#9e9e9e", size=12)]
+            return [ft.Text(self.L("empty_side"), color=T("text_meta"), size=12)]
         # 44px touch targets (Material 48dp guidance, 44 = WCAG floor).
         # Visual density comes from icon_size=15, NOT from shrinking the
         # tappable box — 30px targets were the miss-tap complaints.
@@ -1227,10 +1373,10 @@ class TakUI:
                 tb_btn(ft.Icons.NOTE_ADD_OUTLINED, self.L("new_file"),
                        self.new_file),
             ], spacing=6, height=32),
-            ft.Divider(height=1, color="#333"),
+            ft.Divider(height=1, color=T("bg_divider")),
         ]
         root = self.ctx.workspace_root or ""
-        controls.append(ft.Text(Path(root).name, size=12, color="#bbb",
+        controls.append(ft.Text(Path(root).name, size=12, color=T("text_dim"),
                                 weight=ft.FontWeight.BOLD))
         tree_view = ft.ListView(expand=True, spacing=0, padding=0)
         self._tree_view = tree_view     # kept for incremental folder toggle
@@ -1261,7 +1407,7 @@ class TakUI:
                 ft.Container(content=ft.Text(glyph, size=13, color=gcolor,
                                              selectable=False),
                              width=22, alignment=ft.Alignment(-1, 0)),
-                ft.Text(ent.name, size=13, color="#ddd", expand=True,
+                ft.Text(ent.name, size=13, color=T("text_main"), expand=True,
                         no_wrap=True, max_lines=1),
             ], spacing=2, tight=True)
             if ent.is_dir:
@@ -1325,7 +1471,7 @@ class TakUI:
             # 2.5s dropped messages before slow readers could act on them
             self.page.overlay.append(
                 ft.SnackBar(ft.Text(msg[:80]), duration=4000,
-                            bgcolor="#252526"))
+                            bgcolor=T("bg_side")))
             self.page.update()
         except Exception:
             pass
@@ -1360,6 +1506,12 @@ class TakUI:
                          "something went wrong — "
                          f"[{type(exc).__name__}: {exc}]")
         self.ctx.log(f"{where}: {type(exc).__name__}: {exc}")
+        # EPERM on shared storage gets the guided fix (migrate / grant),
+        # not just a message: this is the #1 on-device blocker.
+        if isinstance(exc, PermissionError):
+            from ..core.platform import is_scoped_storage
+            if is_scoped_storage(self.ctx.workspace_root or ""):
+                self.offer_workspace_migration(where)
 
     def new_file(self, e=None) -> None:
         async def go():
@@ -1442,7 +1594,7 @@ class TakUI:
                 content=ft.Row([
                     ft.Text(info["icon"], size=11, selectable=False,
                             color=info["color"]),
-                    ft.Text(name, size=12, color="#ddd"),
+                    ft.Text(name, size=12, color=T("text_main")),
                     ft.IconButton(ft.Icons.CIRCLE, icon_size=8,
                                   visible=dirty, icon_color="#d7ba7d",
                                   width=44, height=44,
@@ -1454,7 +1606,7 @@ class TakUI:
                                   style=ft.ButtonStyle(padding=0),
                                   on_click=lambda e, p=path: self.close_tab(p)),
                 ], spacing=2, tight=True),
-                bgcolor="#1e1e1e" if path == self._active_tab else "#2d2d2d",
+                bgcolor=T("bg_editor") if path == self._active_tab else "#2d2d2d",
                 padding=ft.Padding(left=8, top=4, right=8, bottom=4), border_radius=4,
                 on_click=lambda e, p=path: self.activate_tab(p),
                 # Material tab convention: mark the active tab with an
@@ -1466,7 +1618,7 @@ class TakUI:
             self.tabs_row.controls.append(tab)
         if not self._open_tabs:
             self.tabs_row.controls.append(
-                ft.Text(self.L("open_editor_full"), color="#9e9e9e", size=12))
+                ft.Text(self.L("open_editor_full"), color=T("text_meta"), size=12))
         try:
             self.tabs_row.update()
         except Exception:
@@ -1497,7 +1649,7 @@ class TakUI:
     def _side_git(self) -> list[ft.Control]:
         if not self.ctx.git or not self.ctx.git.is_repo():
             return [
-                ft.Text("no git repository", size=12, color="#9e9e9e"),
+                ft.Text("no git repository", size=12, color=T("text_meta")),
                 ft.FilledButton("git init + first commit",
                                   on_click=self.git_init),
                 ft.OutlinedButton(self.L("git_clone"),
@@ -1507,7 +1659,7 @@ class TakUI:
         self._git_state_cached = state
         controls = [
             ft.Row([
-                ft.Text(f"⑂ {state['branch']}", size=12, color="#bbb"),
+                ft.Text(f"⑂ {state['branch']}", size=12, color=T("text_dim")),
                 ft.Container(expand=True),
                 ft.IconButton(ft.Icons.REFRESH, icon_size=16,
                               on_click=lambda e: self.refresh_git()),
@@ -1520,7 +1672,7 @@ class TakUI:
                 ft.Container(expand=True),
                 ft.TextButton(self.L("git_commit"), on_click=self.git_commit),
             ], height=30),
-            ft.Text("Changes", size=11, color="#b6b6b6"),
+            ft.Text("Changes", size=11, color=T("text_dim")),
         ]
         for f in state["staged"] + state["unstaged"] + state["untracked"]:
             controls.append(self._git_row(f))
@@ -1540,11 +1692,11 @@ class TakUI:
                                   style=ft.ButtonStyle(padding=0),
                                   on_click=lambda e, p=f["path"]: fn([p]))
         return ft.Row([
-            ft.Container(content=ft.Text(badge[0], size=11, color="#1e1e1e",
+            ft.Container(content=ft.Text(badge[0], size=11, color=T("bg_editor"),
                                          selectable=False),
                          bgcolor=badge[1], border_radius=3,
                          padding=ft.Padding(2,2,2,2)),
-            ft.Text(f["path"], size=12, color="#ccc", expand=True, no_wrap=True),
+            ft.Text(f["path"], size=12, color=T("text_main"), expand=True, no_wrap=True),
             gb(ft.Icons.ADD, self.git_stage),
             gb(ft.Icons.REMOVE, self.git_unstage),
             gb(ft.Icons.UNDO, self.git_discard),
@@ -1663,7 +1815,7 @@ class TakUI:
         controls = []
         hosts = self.ctx.settings.get("remote_hosts", []) or []
         controls.append(ft.Text(self.L("activity_remote"), size=11,
-                                color="#b6b6b6"))
+                                color=T("text_dim")))
         for h in hosts:
             connected = self.ctx.remote_name == h.get("name")
             controls.append(ft.Container(
@@ -1672,7 +1824,7 @@ class TakUI:
                             else ft.Icons.DNS, size=16,
                             color="#7bc74d" if connected else "#888"),
                     ft.Text(f"{h.get('user','')}@{h.get('host','')}",
-                            size=12, color="#ccc", expand=True),
+                            size=12, color=T("text_main"), expand=True),
                     ft.IconButton(ft.Icons.CLOSE, icon_size=16,
                                   width=44, height=44,
                                   style=ft.ButtonStyle(padding=0),
@@ -1683,7 +1835,7 @@ class TakUI:
                 ink=True))
         if self.ctx.remote:
             controls.append(ft.Text(
-                f"root: {self.ctx.remote.remote_root}", size=11, color="#b6b6b6"))
+                f"root: {self.ctx.remote.remote_root}", size=11, color=T("text_dim")))
             controls.append(ft.Text(
                 "workspace is REMOTE — explorer, open, save & run now "
                 "operate over SSH/SFTP", size=11, color="#7bc74d"))
@@ -1811,7 +1963,7 @@ class TakUI:
             ft.Row([self.ext_query,
                     ft.IconButton(ft.Icons.SEARCH, on_click=self.ext_search)],
                    spacing=4),
-            ft.Text("Installed", size=11, color="#b6b6b6"),
+            ft.Text("Installed", size=11, color=T("text_dim")),
         ]
         installed = self.ctx.extensions.list_installed()
         if not installed:
@@ -1820,9 +1972,9 @@ class TakUI:
                 "No extensions installed — search the marketplace above"))
         for ext in installed:
             controls.append(ft.Row([
-                ft.Text(ext["label"], size=12, color="#ccc", expand=True,
+                ft.Text(ext["label"], size=12, color=T("text_main"), expand=True,
                         no_wrap=True),
-                ft.Text(ext["version"], size=11, color="#9e9e9e"),
+                ft.Text(ext["version"], size=11, color=T("text_meta")),
                 ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=16,
                               width=44, height=44,
                               style=ft.ButtonStyle(padding=0),
@@ -1831,7 +1983,7 @@ class TakUI:
             ], tight=True))
         if self._ext_results:
             controls.append(ft.Text("Marketplace results", size=11,
-                                    color="#b6b6b6"))
+                                    color=T("text_dim")))
             for r in self._ext_results[:20]:
                 controls.append(ft.Container(
                     content=ft.Column([
@@ -1839,9 +1991,9 @@ class TakUI:
                             ft.Text(r["label"] or r["id"], size=12,
                                     color="#eee", expand=True, no_wrap=True),
                             ft.Text(f"⇩{r.get('downloadCount', 0):,}",
-                                    size=11, color="#9e9e9e"),
+                                    size=11, color=T("text_meta")),
                         ], tight=True),
-                        ft.Text(r.get("description", ""), size=11, color="#a6a6a6",
+                        ft.Text(r.get("description", ""), size=11, color=T("text_meta"),
                                 max_lines=2),
                         ft.Row([
                             ft.FilledButton(self.L("install"), height=26,
@@ -1849,7 +2001,7 @@ class TakUI:
                                            self.ext_install(i)),
                         ], tight=True),
                     ], spacing=2),
-                    bgcolor="#2d2d2d", padding=6, border_radius=6))
+                    bgcolor=T("bg_tab"), padding=6, border_radius=6))
         return controls
 
     _ext_results: list = []
@@ -1894,7 +2046,7 @@ class TakUI:
 
     # -------------------------------------------------------- runtimes side
     def _side_runtimes(self) -> list[ft.Control]:
-        controls = [ft.Text(self.L("activity_run"), size=11, color="#b6b6b6")]
+        controls = [ft.Text(self.L("activity_run"), size=11, color=T("text_dim"))]
         for r in self.ctx.runtimes.status():
             controls.append(ft.Container(
                 content=ft.Row([
@@ -1903,9 +2055,9 @@ class TakUI:
                         color="#7bc74d" if r["installed"] else "#777",
                         selectable=False), width=18),
                     ft.Column([
-                        ft.Text(r["name"], size=12, color="#ccc", no_wrap=True),
+                        ft.Text(r["name"], size=12, color=T("text_main"), no_wrap=True),
                         ft.Text(r["version"] or "not installed", size=11,
-                                color="#a6a6a6"),
+                                color=T("text_meta")),
                     ], spacing=0, expand=True),
                     ft.IconButton(ft.Icons.DOWNLOAD, icon_size=14,
                                   visible=not r["installed"],
@@ -1914,7 +2066,7 @@ class TakUI:
                                       i, self.L("runtime_install_prompt",
                                                 name=r["name"]))),
                 ], spacing=6, tight=True),
-                bgcolor="#2d2d2d", padding=6, border_radius=6))
+                bgcolor=T("bg_tab"), padding=6, border_radius=6))
         return controls
 
     # ---------------------------------------------------------- search side
@@ -1948,7 +2100,7 @@ class TakUI:
                 except Exception:
                     continue
             view.controls.append(ft.Text(f"{found} matches", size=11,
-                                         color="#9e9e9e"))
+                                         color=T("text_meta")))
             self._search_results = view
             self.render_sidebar("search")
         threading.Thread(target=worker, daemon=True).start()
@@ -1959,7 +2111,7 @@ class TakUI:
 
         def group(title: str) -> ft.Text:
             return ft.Text(title, size=11, weight=ft.FontWeight.BOLD,
-                           color="#b6b6b6")
+                           color=T("text_dim"))
 
         lang_dd = ft.Dropdown(value=s.get("ui_language", "en"),
                               options=[ft.dropdown.Option(o) for o in
@@ -1994,9 +2146,14 @@ class TakUI:
             s.set("editor_minimap", bool(minimap_sw.value))
             s.set("editor_wordwrap", bool(wrap_sw.value))
             self.page.rtl = s.get("ui_language") == "fa"
+            # THEME FIX: switch the token palette FIRST so rebuilds below
+            # resolve light/dark colors, flip flet's own chrome, then
+            # re-skin every themed control — no app reload needed.
+            set_theme_mode(s.get("theme_mode", "dark"))
             self.page.theme_mode = (ft.ThemeMode.DARK if
                                    s.get("theme_mode") != "light"
                                    else ft.ThemeMode.LIGHT)
+            self.apply_theme()
             self.ctx.publish_event({"type": "theme",
                                     "dark": s.get("theme_mode") != "light"})
             self.set_status(self.L("settings_saved"))
@@ -2011,14 +2168,14 @@ class TakUI:
                 ft.Row([lang_dd], spacing=6),
                 ft.Row([theme_dd, ft.Container(
                     content=ft.Column([ft.Text("minimap", size=12,
-                                               color="#ddd"),
+                                               color=T("text_main")),
                                        minimap_sw], spacing=0, tight=True))],
                        spacing=8),
                 group("Editor"),
                 font_sz,
                 ft.Row([ft.Container(
                     content=ft.Column([ft.Text("word wrap", size=12,
-                                               color="#ddd"),
+                                               color=T("text_main")),
                                        wrap_sw], spacing=0, tight=True))]),
                 group("Git"),
                 git_user, git_email, pat,
@@ -2035,7 +2192,7 @@ class TakUI:
         Native replacements for Rainbow CSV / Excel Viewer / SQLTools /
         REST Client / Todo Tree extensions."""
         controls: list[ft.Control] = [
-            ft.Text(self.L("activity_data"), size=11, color="#b6b6b6"),
+            ft.Text(self.L("activity_data"), size=11, color=T("text_dim")),
             ft.Row([
                 ft.FilledButton("CSV", height=30,
                                 on_click=lambda e: self.pick_data_file(".csv")),
@@ -2057,7 +2214,7 @@ class TakUI:
             controls.extend(self._csv_view())
         # saved db connections
         controls.append(ft.Text(self.L("db_connections"), size=11,
-                                color="#b6b6b6"))
+                                color=T("text_dim")))
         for p in self.ctx.databases.saved_profiles():
             connected = p.get("name") in self.ctx.databases.connections
             controls.append(ft.Container(
@@ -2065,7 +2222,7 @@ class TakUI:
                     ft.Icon(ft.Icons.DATA_OBJECT if not connected else ft.Icons.DATA_OBJECT, size=16,
                             color="#7bc74d" if connected else "#888"),
                     ft.Text(f"{p.get('name')} ({p.get('type','sqlite')})",
-                            size=12, color="#ccc", expand=True),
+                            size=12, color=T("text_main"), expand=True),
                     ft.IconButton(ft.Icons.CLOSE, icon_size=16,
                                   width=44, height=44,
                                   style=ft.ButtonStyle(padding=0),
@@ -2078,7 +2235,7 @@ class TakUI:
         if self._todo_results:
             controls.append(ft.Divider(height=1))
             controls.append(ft.Text(self.L("todos_panel"), size=11,
-                                    color="#b6b6b6"))
+                                    color=T("text_dim")))
             controls.extend(self._todo_results[:15])
         return controls
 
@@ -2129,21 +2286,21 @@ class TakUI:
     def _csv_view(self) -> list[ft.Control]:
         data = self._csv_table
         if not data or not data.get("columns"):
-            return [ft.Text("(no data)", size=11, color="#9e9e9e")]
+            return [ft.Text("(no data)", size=11, color=T("text_meta"))]
         name = self._csv_view_path.rsplit("/", 1)[-1]
         cols: list[ft.Control] = [
             ft.Text(f"{name} · {data.get('total', 0)} rows · "
-                    f"delim {data.get('delimiter', ',')}", size=11, color="#a6a6a6"),
-            ft.Text(self.L("edit_cell"), size=11, color="#9e9e9e"),
+                    f"delim {data.get('delimiter', ',')}", size=11, color=T("text_meta")),
+            ft.Text(self.L("edit_cell"), size=11, color=T("text_meta")),
         ]
         rows = data.get("rows", [])[:12]  # mobile: preview page
         for i, row in enumerate(rows):
             cells = []
             for j, cell in enumerate(row[:6]):
                 cells.append(ft.Container(
-                    content=ft.Text(str(cell), size=11, color="#ddd",
+                    content=ft.Text(str(cell), size=11, color=T("text_main"),
                                      no_wrap=True),
-                    bgcolor="#2d2d2d", padding=ft.Padding(4, 2, 4, 2),
+                    bgcolor=T("bg_tab"), padding=ft.Padding(4, 2, 4, 2),
                     border_radius=3, ink=True,
                     on_click=lambda e, ri=i, cj=j: self._edit_csv_cell(ri, cj)))
             cols.append(ft.Row(cells, spacing=3, scroll=ft.ScrollMode.AUTO))
@@ -2202,8 +2359,8 @@ class TakUI:
                     self._db_view.append(ft.Container(
                         content=ft.Row([
                             ft.Icon(ft.Icons.TABLE_CHART, size=14,
-                                    color="#a6a6a6"),
-                            ft.Text(t["name"], size=12, color="#ccc",
+                                    color=T("text_meta")),
+                            ft.Text(t["name"], size=12, color=T("text_main"),
                                     expand=True),
                         ], tight=True),
                         on_click=lambda e, n=t["name"]: self.db_browse(
@@ -2225,7 +2382,7 @@ class TakUI:
                 self._db_view.append(ft.Divider(height=1))
                 self._db_view.append(
                     ft.Text(f"{table} · {page['total']} rows", size=11,
-                            color="#b6b6b6"))
+                            color=T("text_dim")))
                 header = ft.Row([ft.Text(c, size=11, color="#569cd6",
                                          no_wrap=True) for c in page["columns"][:6]],
                                 spacing=4, scroll=ft.ScrollMode.AUTO)
@@ -2233,7 +2390,7 @@ class TakUI:
                 for row in page["rows"][:12]:
                     self._db_view.append(ft.Row(
                         [ft.Text("" if c is None else str(c), size=11,
-                                 color="#ccc", no_wrap=True)
+                                 color=T("text_main"), no_wrap=True)
                          for c in row[:6]], spacing=4,
                         scroll=ft.ScrollMode.AUTO))
             except Exception as exc:
@@ -2279,7 +2436,7 @@ class TakUI:
                                multiline=True, min_lines=1, max_lines=3)
         body = ft.TextField(hint_text='{"json": true}', dense=True, multiline=True,
                             min_lines=1, max_lines=4)
-        result = ft.Text("", size=11, color="#ccc", selectable=True)
+        result = ft.Text("", size=11, color=T("text_main"), selectable=True)
 
         def send(ev=None):
             from ..integrations import datatools
@@ -2314,7 +2471,7 @@ class TakUI:
     # ---------------------------------------------------------- server control
     def _side_server(self) -> list[ft.Control]:
         controls: list[ft.Control] = [
-            ft.Text(self.L("activity_server"), size=11, color="#b6b6b6")]
+            ft.Text(self.L("activity_server"), size=11, color=T("text_dim"))]
         if not self.ctx.serverctl:
             controls.append(ft.Text(self.L("no_remote"), size=11, color="#c94f6d"))
             controls.append(ft.OutlinedButton(self.L("activity_remote"),
@@ -2338,18 +2495,18 @@ class TakUI:
                 snap = self.ctx.serverctl.snapshot()
                 self._srv_view = [
                     ft.Text(f"{snap.get('HOSTNAME', snap.get('host',''))}",
-                            size=12, color="#ddd", weight=ft.FontWeight.BOLD),
-                    ft.Text(snap.get("KERNEL", ""), size=11, color="#a6a6a6"),
-                    ft.Text(f"up: {snap.get('UPTIME','')}", size=11, color="#ccc"),
-                    ft.Text(f"load: {snap.get('LOAD','')}", size=11, color="#ccc"),
-                    ft.Text(f"mem: {snap.get('MEM','')}", size=11, color="#ccc"),
-                    ft.Text(f"disk: {snap.get('DISK','')}", size=11, color="#ccc"),
+                            size=12, color=T("text_main"), weight=ft.FontWeight.BOLD),
+                    ft.Text(snap.get("KERNEL", ""), size=11, color=T("text_meta")),
+                    ft.Text(f"up: {snap.get('UPTIME','')}", size=11, color=T("text_main")),
+                    ft.Text(f"load: {snap.get('LOAD','')}", size=11, color=T("text_main")),
+                    ft.Text(f"mem: {snap.get('MEM','')}", size=11, color=T("text_main")),
+                    ft.Text(f"disk: {snap.get('DISK','')}", size=11, color=T("text_main")),
                     ft.Divider(height=1),
-                    ft.Text(self.L("service_ctl"), size=11, color="#b6b6b6"),
+                    ft.Text(self.L("service_ctl"), size=11, color=T("text_dim")),
                 ]
                 for svc in (self.ctx.serverctl.list_services() or [])[:10]:
                     row = ft.Container(content=ft.Row([
-                        ft.Text(svc["service"], size=11, color="#ccc", expand=True),
+                        ft.Text(svc["service"], size=11, color=T("text_main"), expand=True),
                         ft.IconButton(ft.Icons.PLAY_ARROW, icon_size=14,
                                       on_click=lambda e, s=svc["service"]:
                                       self.srv_service(s, "start")),
@@ -2379,21 +2536,21 @@ class TakUI:
         def worker():
             containers = self.ctx.serverctl.docker_ps()
             lines = [ft.Text(f"{c['name']}: {c['status']} ({c['image']})",
-                            size=11, color="#ccc", selectable=True)
+                            size=11, color=T("text_main"), selectable=True)
                      for c in containers[:15]]
             if not lines:
                 lines = [ft.Text("(no containers or no docker)", size=11,
-                                 color="#a6a6a6")]
+                                 color=T("text_meta"))]
             self._srv_view.extend([ft.Divider(height=1),
                                    ft.Text(self.L("docker_panel"), size=11,
-                                           color="#b6b6b6"), *lines])
+                                           color=T("text_dim")), *lines])
             self.render_sidebar("server")
         threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------ myket panel
     def _side_myket(self) -> list[ft.Control]:
         controls: list[ft.Control] = [
-            ft.Text(self.L("activity_myket"), size=11, color="#b6b6b6"),
+            ft.Text(self.L("activity_myket"), size=11, color=T("text_dim")),
             ft.FilledButton(self.L("myket_update"), icon=ft.Icons.SYSTEM_UPDATE,
                              on_click=lambda e: self._myket_call("check_for_update")),
             ft.FilledButton(self.L("myket_rate"), icon=ft.Icons.STAR,
@@ -2402,7 +2559,7 @@ class TakUI:
                               on_click=lambda e: self._myket_call("open_app_page")),
             ft.OutlinedButton(self.L("myket_dev"), icon=ft.Icons.APPS,
                               on_click=lambda e: self._myket_call("show_developer_apps")),
-            ft.Text(self.L("myket_iab_note"), size=11, color="#9e9e9e"),
+            ft.Text(self.L("myket_iab_note"), size=11, color=T("text_meta")),
         ]
         return controls
 

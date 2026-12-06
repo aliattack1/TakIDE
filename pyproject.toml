@@ -91,5 +91,14 @@ packages = [
     "ir.mservices.market",
 ]
 
+# visibility for the package: scheme (app-details deep link): the
+# migration dialog's 'Grant all-files access' button opens this app's
+# page in system settings via "package:com.takide" — Android 11+
+# requires declaring the VIEW intent for the package scheme, or the
+# launch silently fails (can_launch_url returns false).
 [[tool.flet.android.queries.intent]]
 action = "com.termux.RUN_COMMAND"
+
+[[tool.flet.android.queries.intent]]
+action = "android.intent.action.VIEW"
+scheme = "package"
