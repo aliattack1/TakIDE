@@ -50,12 +50,11 @@ def test_settings_roundtrip(tmp: Path):
     assert Settings(tmp / "s.json").get("git.username") == "ada"
 
 
-def test_settings_nested_and_recents(tmp: Path):
+def test_settings_active_project(tmp: Path):
     s = Settings(tmp / "s.json")
-    s.add_recent_workspace("/a/b"); s.add_recent_workspace("/c")
-    s.add_recent_workspace("/a/b")
-    recents = s.get("recent_workspaces")
-    assert recents[0] == "/a/b" and recents.count("/a/b") == 1
+    s.set("active_project", "my-app")
+    assert Settings(tmp / "s.json").get("active_project") == "my-app"
+    assert s.get("recent_workspaces") is None  # old key fully removed
 
 
 def test_i18n_languages():
@@ -118,6 +117,37 @@ def test_documents_and_autosave(tmp: Path):
     p.write_text("changed externally", "utf-8")
     ds.refresh_from_disk(str(p))
     assert "externally" in ds.docs[str(p)].text()
+
+
+# ------------------------------------------------------------- projects
+def test_projects_model(tmp: Path, monkeypatch):
+    """The app-scoped project model: create/list/switch/delete, active
+    persistence, and the no-permissions guarantee (everything lives
+    under default_workspace_root())."""
+    from takide.core import projects as pm
+    monkeypatch.setenv("HOME", str(tmp / "home"))
+    monkeypatch.setattr(pm, "default_workspace_root",
+                        lambda: tmp / "home" / "TakProjects")
+    s = Settings(tmp / "s.json")
+
+    # fresh state: active_project() auto-creates Default
+    assert pm.list_projects() == []
+    assert pm.active_project(s) == "Default"
+    assert (tmp / "home" / "TakProjects" / "Default" / "main.py").exists()
+
+    # create + sanitize + uniquify
+    pm.create_project("my app", s)
+    pm.create_project("my app", s)
+    names = pm.list_projects()
+    assert names == ["Default", "my app", "my app (2)"]
+    assert s.get("active_project") == "my app (2)"
+
+    # delete active → falls back to first remaining
+    pm.delete_project("my app (2)", s)
+    assert pm.active_project(s) == "Default"
+
+    # directory-escape attempt is neutralized (path chars → '_')
+    assert pm.sanitize_project_name("../../etc") == ".._.._etc"
 
 
 # ------------------------------------------------------------- http server

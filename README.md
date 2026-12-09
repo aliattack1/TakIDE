@@ -88,9 +88,24 @@ flet build apk --release
 `pyproject.toml` already declares everything the APK needs:
 
 - `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE` permissions
+  (and nothing else: **no storage permissions** — projects live in the
+  app's private storage, which every Android version grants by default)
 - `<queries>` entries for `com.termux`, `com.termux.tasker`, `com.termux.api`
   so the app can detect and launch Termux components on Android 11+
 - `min_sdk_version = 24` (Termux requires Android 7+)
+
+## Projects (app storage — the only workspace model)
+
+The app is project-based: everything the user works on lives in the app's
+own private storage under `<app-home>/projects/<project-name>/`. There is
+no workspace picker and no shared-storage option, so no storage
+permissions are ever requested (no "All files access" — the toggle that
+never showed up on device is gone entirely). The first launch
+auto-creates a `Default` project; "Projects" (appbar folder icon or the
+project name in the appbar) opens the switcher to create, open and
+delete projects. Git clone lands in a new project too. Note the standard
+Android trade-off: uninstalling the app removes the projects (that is
+what app-scoped storage means); use git remotes for anything precious.
 
 Copy `build/app/outputs/apk/debug/app-debug.apk` (or the release APK) to the
 phone and install it ("install from unknown sources" must be allowed).

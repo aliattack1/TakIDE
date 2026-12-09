@@ -20,16 +20,6 @@ except Exception:  # pragma: no cover
 ANDROID = sys.platform == "linux" and "ANDROID_ROOT" in os.environ \
     or os.path.exists("/system/bin/link64") or os.path.exists("/data/data/com.termux")
 
-# The applicationId of the built APK. flet derives it from pyproject's
-# [tool.flet] org + project name (org="com.takide", project="TakIDE" →
-# com.takide.takide — case-folded and joined with another dot). This is
-# what Android Settings shows the app under, and the ONLY valid value
-# for package:<id> deep links such as the all-files-access settings
-# screen; a wrong id opens a dead settings page with no toggle.
-# (Myket store listing uses a different id, com.takide.app — see
-# integrations/myket.py.)
-APP_ID = "com.takide.takide"
-
 
 def is_android() -> bool:
     return ANDROID
@@ -62,46 +52,25 @@ def termux_apps_dir() -> Path | None:
     return None
 
 
-def is_scoped_storage(path: str | Path) -> bool:
-    """True when `path` is Android shared/scoped storage (sdcard paths).
-
-    On Android 11+ a non-system app cannot create/rename arbitrary files
-    there without MANAGE_EXTERNAL_STORAGE ("All files access"); writes
-    come back as EPERM "Operation not permitted" even though the
-    directory lists fine. The UI uses this to steer the user to
-    app-private storage (or warn loudly when they insist).
-    """
-    s = str(path)
-    return s.startswith("/storage/emulated") or s.startswith("/sdcard") \
-        or s.startswith("/storage/self/primary") or s.startswith("/mnt/media_rw")
-
-
 def default_workspace_root() -> Path:
-    """Where new projects/workspaces live on this device.
+    """The ONLY place user projects live on this device: app-scoped
+    storage. All projects are subfolders of this root (see
+    core/projects.py) — the user never picks a workspace location.
 
-    Android: prefer app-private storage — HOME under the app's own
-    /data/data dir (set by serious_python) or the app documents dir both
-    write fine. /storage/emulated/0 (shared storage) can NOT create
-    files without All-files-access, which is exactly the EPERM the
-    user hit on 'untitled.py.takide-tmp'; it is only a last resort.
+    Android: HOME under the app's own /data/data dir (set by
+    serious_python) needs zero permissions and always accepts file
+    creation — the /storage/emulated/0 shared-storage EPERM on
+    'untitled.py.takide-tmp' came from letting workspaces land there,
+    so that option is gone entirely (no picker, no migration, no
+    All-files-access request — nothing to grant in Android Settings).
     """
     if is_android():
-        # 1) app-private home (serious_python sets HOME)
         home = os.environ.get("HOME")
-        if home and "/data/data" in home:
-            cand = Path(home) / "projects"
-            try:
-                cand.mkdir(parents=True, exist_ok=True)
-                return cand
-            except Exception:
-                pass
-        # 2) public sdcard projects dir — readable, and usually writable
-        #    for app-created files, but NOT for new files without
-        #    All-files-access; callers warn via is_scoped_storage().
-        sd = Path("/storage/emulated/0/TakIDE")
+        base = Path(home) if home and "/data/data" in home else Path.home()
+        cand = base / "projects"
         try:
-            sd.mkdir(parents=True, exist_ok=True)
-            return sd
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
         except Exception:
             return Path("/data/local/tmp/takide")
     home = Path.home()

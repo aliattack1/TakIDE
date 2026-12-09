@@ -33,7 +33,7 @@ from ..core.events import (
     EV_STATUS, EV_TERMUX_STATE, bus,
 )
 from ..core.i18n import tr
-from ..core.platform import default_workspace_root, human_size, is_android
+from ..core.platform import human_size, is_android
 from ..integrations.git import GitRepo
 from ..integrations.termux import TermuxBridge
 from ..workspace.languages import lang_info
@@ -173,11 +173,18 @@ class TakUI:
             pass
 
     def _build_appbar(self) -> ft.Control:
-        """Top app bar: workspace name + primary actions (NN/g: primary
-        actions near 2cm; one clear place instead of scattered buttons)."""
-        title = Path(self.ctx.workspace_root or "").name or "TakIDE"
-        self.ws_title = ft.Text(title, size=16, weight=ft.FontWeight.BOLD,
-                                color=T("text_bright"))
+        """Top app bar: project name + primary actions (NN/g: primary
+        actions near 2cm; one clear place instead of scattered buttons).
+        Tapping the title opens the project switcher — the replacement
+        for the old workspace picker."""
+        title = getattr(self.ctx, "project_name", None) \
+            or Path(self.ctx.workspace_root or "").name or "TakIDE"
+        self.ws_title = ft.TextButton(
+            content=ft.Text(title, size=16, weight=ft.FontWeight.BOLD,
+                            color=T("text_bright")),
+            on_click=self.open_projects_dialog,
+            style=ft.ButtonStyle(padding=0))
+
         def ap(icon, tip, on_click, icon_size=20):
             return ft.IconButton(icon=icon, icon_size=icon_size,
                                  tooltip=tip, on_click=on_click,
@@ -194,8 +201,8 @@ class TakUI:
                               self.open_palette)
         return ft.Container(
             content=ft.Row([
-                ap(ft.Icons.FOLDER_OPEN, self.L("open_workspace"),
-                   self.pick_workspace),
+                ap(ft.Icons.FOLDER_OPEN, self.L("projects"),
+                   self.open_projects_dialog),
                 self.ws_title,
                 ft.Container(expand=True),
                 self.palette_btn,
@@ -446,8 +453,8 @@ class TakUI:
                 ft.FilledButton(self.L("open_editor_full"),
                                   icon=ft.Icons.OPEN_IN_NEW,
                                   on_click=self.open_monaco),
-                ft.OutlinedButton(self.L("open_workspace"),
-                                  on_click=self.pick_workspace),
+                ft.OutlinedButton(self.L("projects"),
+                                  on_click=self.open_projects_dialog),
                 ft.OutlinedButton(self.L("new_project"),
                                   on_click=self.new_project),
             ], alignment=ft.MainAxisAlignment.CENTER, spacing=10),
@@ -742,7 +749,7 @@ class TakUI:
             ("new_folder", ft.Icons.CREATE_NEW_FOLDER_OUTLINED,
              self.new_folder),
             ("new_project", ft.Icons.FOLDER_OPEN, self.new_project),
-            ("open_workspace", ft.Icons.FOLDER_OPEN, self.pick_workspace),
+            ("projects", ft.Icons.FOLDER_OPEN, self.open_projects_dialog),
             ("save", ft.Icons.SAVE_OUTLINED, self._palette_save_all),
             ("terminal", ft.Icons.TERMINAL, self.toggle_terminal_panel),
             ("activity_git", ft.Icons.CALL_SPLIT, self._palette_git),
@@ -894,16 +901,10 @@ class TakUI:
         self.render_sidebar("explorer")
         # autosave loop
         page.run_task(self._autosave_loop)
-        # open last workspace
-        last = self.ctx.settings.get("recent_workspaces", [])
-        if last and Path(last[0]).is_dir():
-            self.ctx.open_workspace(last[0])
-            self.render_sidebar("explorer")
-            # read-only shared-storage workspace: offer the fix NOW
-            # (old behavior buried it in a status line; the user then hit
-            # EPERM at new-file time with no visible way out)
-            if not getattr(self.ctx, "shared_storage_writable", True):
-                self.offer_workspace_migration("startup")
+        # open the active project — app-scoped storage only, so this
+        # always succeeds (no picker, no permissions, no migration offer)
+        self.ctx.open_active_project()
+        self.render_sidebar("explorer")
 
     async def _autosave_loop(self) -> None:
         mins = float(self.ctx.settings.get("auto_save_minutes", 2))
@@ -1061,29 +1062,23 @@ class TakUI:
         self.set_status(self.L("open_editor_full"))
 
     def pick_workspace(self, e=None) -> None:
-        async def go():
-            p = await self.ctx.pick_directory()
-            if p:
-                self.ctx.open_workspace(p)
-                self.render_sidebar("explorer")
-        self.page.run_task(go)
+        """Replaced by the project model: there is no directory picker
+        anymore — users create projects inside app storage. The appbar
+        button and palette entry route here as a soft landing, pointing
+        at the Projects switcher instead of a dead action."""
+        self.set_status("workspaces are projects now — use the Projects button")
+        self.open_projects_dialog()
 
     def new_project(self, e=None) -> None:
         async def go():
             try:
-                name = await self.prompt(self.L("new_project"), "hello-world")
+                name = await self.prompt(self.L("new_project"), "my-app")
                 if not name:
                     return
-                # safe default root: app-private on Android (never the
-                # scoped /storage/emulated dir where creates EPERM)
-                root = Path(default_workspace_root()) / name
-                root.mkdir(parents=True, exist_ok=True)
-                (root / "main.py").write_text(
-                    'print("hello from TakIDE")\n', "utf-8")
-                (root / "README.md").write_text(
-                    f"# {name}\n\nCreated with TakIDE on Android.\n", "utf-8")
-                self.ctx.open_workspace(str(root))
+                self.ctx.create_project(name)
                 self.render_sidebar("explorer")
+                self._sync_project_title()
+                self._flash(f"project '{name}' created")
             except Exception as exc:
                 self._report_exc("new_project", exc)
         self.page.run_task(go)
@@ -1223,194 +1218,150 @@ class TakUI:
             out.append(ft.OutlinedButton(action_lbl, on_click=action))
         return out
 
-    def offer_workspace_migration(self, where: str = "new_file") -> None:
-        """Guided EPERM fix. Shown when a write fails with PermissionError
-        on shared storage (or right after opening a read-only workspace):
-        one tap copies the workspace into app-private storage (always
-        writable, no permissions needed); 'All files access' stays as the
-        alternative for users who want to keep files in shared storage."""
-        if getattr(self, "_migration_dlg_open", False):
-            return
-        self._migration_dlg_open = True
-        # remember what the user was doing, so a successful grant-and-retry
-        # can auto-complete the blocked action (new file) instead of
-        # leaving them to start over
-        self._grant_where = where
-
-        # Idempotent close. Flet's pop_dialog() only sets open=False;
-        # the dialog is REMOVED from the stack ~300ms later when the exit
-        # animation finishes — that late removal fires on_dismiss. If
-        # on_dismiss also popped, the pop targets the topmost OPEN dialog
-        # and kills whatever opened on top (the all-files manual dialog
-        # flashed shut in <1s on device for exactly this reason).
+    # ------------------------------------------------------------- projects
+    def open_projects_dialog(self, e=None) -> None:
+        """Project switcher: the ONLY way to change what the app works on.
+        All projects live in app-scoped storage (no permissions, no
+        picker); the user creates, opens, deletes projects here — this
+        replaces the old workspace directory picker entirely."""
         state = {"popped": False}
 
         def close(e=None):
             if state["popped"]:
                 return
             state["popped"] = True
-            self._migration_dlg_open = False
             try:
                 self.page.pop_dialog()
             except Exception:
                 pass
 
-        def dismissed(e=None):
-            # framework already removed this dialog — NEVER pop here
-            state["popped"] = True
-            self._migration_dlg_open = False
+        def refresh(e=None):
+            """Rebuild the dialog body after create/delete/switch."""
+            dlg.content = self._projects_dialog_body()
+            try:
+                dlg.update()
+            except Exception:
+                pass
 
-        def migrate(e=None):
-            close()
+        dlg = ft.AlertDialog(
+            title=ft.Text("Projects"),
+            content=self._projects_dialog_body(),
+            actions=[ft.TextButton(self.L("cancel"), on_click=close)],
+            on_dismiss=lambda e: state.update(popped=True),
+        )
+        try:
+            self.page.show_dialog(dlg)
+        except Exception as exc:
+            self.ctx.log(f"projects dialog: {exc}")
 
+    def _projects_dialog_body(self) -> ft.Control:
+        """Rows for the switcher: one row per project with open/delete,
+        active one highlighted, plus 'New project'."""
+        from ..core import projects as projects_mod
+
+        names = self.ctx.list_projects()
+        active = self.ctx.project_name
+        rows: list[ft.Control] = []
+        for name in names:
+            is_active = name == active
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(
+                        ft.Icons.FOLDER if not is_active
+                        else ft.Icons.FOLDER_OPEN,
+                        size=18,
+                        color=T("text_main") if is_active
+                        else T("text_meta")),
+                    ft.Text(name, size=13, expand=True,
+                            weight=ft.FontWeight.BOLD if is_active
+                            else None,
+                            color=T("text_main") if is_active
+                            else T("text_meta")),
+                    ft.IconButton(
+                        ft.Icons.DELETE_OUTLINE, icon_size=16,
+                        tooltip=self.L("delete"),
+                        on_click=lambda e, n=name: self._delete_project_row(n)),
+                ], spacing=4),
+                padding=ft.Padding(6, 2, 2, 2),
+                border_radius=6,
+                bgcolor=T("bg_side") if is_active else None,
+                on_click=lambda e, n=name: self._switch_project_row(n),
+            ))
+        if not names:
+            rows.append(ft.Text(self.L("empty_side"), size=12,
+                                color=T("text_meta")))
+        rows.append(ft.Divider(height=1))
+        rows.append(ft.FilledButton(
+            self.L("new_project"), icon=ft.Icons.ADD,
+            on_click=self.new_project))
+        return ft.Column(rows, tight=True, spacing=4,
+                         scroll=ft.ScrollMode.AUTO)
+
+    def _sync_project_title(self) -> None:
+        """Update the appbar project title in place after a project
+        switch/create/delete (the appbar is built once at startup)."""
+        title = getattr(self.ctx, "project_name", None) \
+            or Path(self.ctx.workspace_root or "").name or "TakIDE"
+        try:
+            self.ws_title.value = title
+            self.ws_title.update()
+        except Exception:
+            pass
+
+    def _switch_project_row(self, name: str) -> None:
+        """Open another project (row tap in the switcher)."""
+        try:
+            self.page.pop_dialog()
+        except Exception:
+            pass
+        self.ctx.open_project(name)
+        self.render_sidebar("explorer")
+        self._sync_project_title()
+        self._flash(f"project: {name}")
+
+    def _delete_project_row(self, name: str) -> None:
+        """Delete a project from the switcher; confirm first. Keeps the
+        app usable when the deleted one was active (auto-fallback)."""
+        def do_delete(e=None):
+            try:
+                self.page.pop_dialog()
+            except Exception:
+                pass
             def worker():
-                new_root = self.ctx.migrate_workspace_to_app_storage()
-                if new_root:
-                    self._flash(f"migrated -> {new_root.rsplit('/', 1)[-1]}")
+                try:
+                    self.ctx.delete_project(name)
                     self.render_sidebar("explorer")
-                else:
-                    self._flash("migration failed — see log")
+                    self._sync_project_title()
+                    self._flash(f"project '{name}' deleted")
+                except Exception as exc:
+                    self._report_exc("delete_project", exc)
             threading.Thread(target=worker, daemon=True).start()
 
-        async def grant(e=None):
-            close()
-            # Open the system "All files access" screen for THIS app via
-            # the package:<applicationId> URI. The id MUST be the real
-            # applicationId of the built APK (com.takide.takide — flet
-            # derives it from pyproject's org="com.takide" + project
-            # "TakIDE"); launching package:com.takide (a nonexistent
-            # package) opened a dead settings page: no app, no toggle.
-            # OEM ROMs (Xiaomi/Samsung/…) often resolve nothing for the
-            # package: URI even with the right id, so the manual path
-            # dialog ALWAYS follows as a fallback.
-            from ..core.platform import APP_ID
-            launched = False
+        def confirm_dlg() -> None:
+            dlg = ft.AlertDialog(
+                title=ft.Text(f"{self.L('delete')} '{name}'?"),
+                content=ft.Text(
+                    "The project folder and all files inside it are "
+                    "removed. This cannot be undone.", size=13),
+                actions=[
+                    ft.FilledButton(self.L("delete"), on_click=do_delete),
+                    ft.TextButton(self.L("cancel"),
+                                  on_click=lambda e: self._close_top_dialog()),
+                ],
+            )
             try:
-                await self.ctx.url_launcher.launch_url(
-                    f"package:{APP_ID}",
-                    mode=ft.LaunchMode.EXTERNAL_APPLICATION)
-                launched = True
+                self.page.show_dialog(dlg)
             except Exception as exc:
-                self.ctx.log(f"all-files launch: {exc}")
-            # manual dialog is ALWAYS useful: on ROMs where the launch
-            # worked it confirms the toggle name (varies by OEM), and
-            # it carries the retry-after-grant action.
-            self._show_all_files_manual(launched)
+                self.ctx.log(f"delete confirm: {exc}")
 
-        dlg = ft.AlertDialog(
-            title=ft.Text(self.L("error") + " — shared storage"),
-            content=ft.Column([
-                ft.Text("This workspace is in Android shared storage "
-                        "(/storage/emulated/0), which blocks creating new "
-                        "files without \"All files access\".", size=13,
-                        color=T("text_main")),
-                ft.Text("Migrate the workspace to app storage (always "
-                        "writable, works immediately) or grant all-files "
-                        "access in system settings.", size=12,
-                        color=T("text_meta")),
-            ], tight=True, spacing=6),
-            actions=[
-                ft.FilledButton("Migrate to app storage", on_click=migrate),
-                ft.TextButton("Grant all-files access", on_click=grant),
-                ft.TextButton(self.L("cancel"), on_click=close),
-            ],
-            on_dismiss=dismissed,   # framework removed it; no pop here
-        )
+        confirm_dlg()
+
+    def _close_top_dialog(self, e=None) -> None:
+        """Pop the topmost dialog if one is open (safe no-op)."""
         try:
-            self.page.show_dialog(dlg)
-        except Exception as exc:
-            self._migration_dlg_open = False
-            self.ctx.log(f"migration dialog: {exc}")
-
-    def _show_all_files_manual(self, attempted_launch: bool = False) -> None:
-        """Manual fallback for granting All files access.
-
-        Shown after tapping 'Grant all-files access': the automatic
-        package: deep link works only on some Android builds (AOSP-ish),
-        and silently does nothing on many OEM ROMs — the user reported
-        'no dialog opens'. This dialog ALWAYS gives the exact manual
-        path, plus a retry that re-probes writes so the workspace
-        unblocks without restarting the app."""
-        from ..core.platform import is_android
-
-        # suppress re-entrant offers while this dialog is up: a stray
-        # EPERM (autosave etc.) must not stack a migration dialog on
-        # top of this one
-        self._migration_dlg_open = True
-        state = {"popped": False}
-
-        def close(e=None):
-            if state["popped"]:
-                return
-            state["popped"] = True
-            self._migration_dlg_open = False
-            try:
-                self.page.pop_dialog()
-            except Exception:
-                pass
-
-        def dismissed(e=None):
-            # framework already removed this dialog — never pop here
-            state["popped"] = True
-            self._migration_dlg_open = False
-
-        def retry(e=None):
-            close()
-
-            def worker():
-                # re-probe: can we create a file in the workspace now?
-                ok = self.ctx.probe_workspace_writable()
-                if ok:
-                    self._flash("all-files access active — writes OK")
-                    self.render_sidebar("explorer")
-                    # auto-complete the action that was blocked when the
-                    # permission error hit (new file creation): the user
-                    # just spent minutes in settings — don't make them
-                    # start over and tap "New file" again
-                    where = getattr(self, "_grant_where", "")
-                    if where == "new_file":
-                        self.new_file()
-                else:
-                    self._flash("still read-only — check the toggle")
-            threading.Thread(target=worker, daemon=True).start()
-
-        intro = ("If the settings screen did not open automatically, "
-                 "follow these steps:") if attempted_launch else \
-                ("Open system settings and follow these steps:")
-        dlg = ft.AlertDialog(
-            title=ft.Text("Grant All files access"),
-            content=ft.Column([
-                ft.Text(intro, size=12, color=T("text_meta")),
-                ft.Text("1. Open Android System Settings", size=13,
-                        color=T("text_main")),
-                ft.Text("2. Apps → Special app access → All files access",
-                        size=13, color=T("text_main")),
-                ft.Text("3. Find TakIDE in the list and tap it", size=13,
-                        color=T("text_main")),
-                ft.Text("4. Turn ON 'Allow management of all files' "
-                        "(on some ROMs: 'Allow access to manage all files')",
-                        size=13, color=T("text_main")),
-                ft.Text("5. Return to TakIDE and tap 'Granted — retry'",
-                        size=13, color=T("text_main")),
-                ft.Text("Alternative route: Settings → Apps → TakIDE → "
-                        "Permissions → 'Files and media' → 'Allow management "
-                        "of all files'. (Names vary by ROM; the 'Special app "
-                        "access' route above exists on Android 11+.)",
-                        size=11, color=T("text_meta")),
-                ft.Text("Tip: the 'Migrate to app storage' button in the "
-                        "previous dialog works without any permission.",
-                        size=11, color=T("text_meta")),
-            ], tight=True, spacing=6, scroll=ft.ScrollMode.AUTO),
-            actions=[
-                ft.FilledButton("Granted — retry", on_click=retry),
-                ft.TextButton(self.L("cancel"), on_click=close),
-            ],
-            on_dismiss=dismissed,   # framework removed it; no pop here
-        )
-        try:
-            self.page.show_dialog(dlg)
-        except Exception as exc:
-            self.ctx.log(f"all-files manual dialog: {exc}")
+            self.page.pop_dialog()
+        except Exception:
+            pass
 
     def _skeleton_rows(self, n: int = 5) -> list[ft.Control]:
         """Skeleton placeholder rows (perceived-speed research: users judge
@@ -1604,8 +1555,7 @@ class TakUI:
     # fail all three). Each entry: (what+why, what to do).
     _EXC_ADVICE = {
         PermissionError: ("the file or folder is read-only here",
-                           "move the workspace to app storage or grant "
-                           "All-files access in system settings"),
+                           "report this — project storage should be writable"),
         FileNotFoundError: ("the file or folder was not found",
                             "refresh the explorer and retry"),
         IsADirectoryError: ("that path is a folder, not a file",
@@ -1629,12 +1579,6 @@ class TakUI:
                          "something went wrong — "
                          f"[{type(exc).__name__}: {exc}]")
         self.ctx.log(f"{where}: {type(exc).__name__}: {exc}")
-        # EPERM on shared storage gets the guided fix (migrate / grant),
-        # not just a message: this is the #1 on-device blocker.
-        if isinstance(exc, PermissionError):
-            from ..core.platform import is_scoped_storage
-            if is_scoped_storage(self.ctx.workspace_root or ""):
-                self.offer_workspace_migration(where)
 
     def new_file(self, e=None) -> None:
         async def go():
@@ -1922,12 +1866,15 @@ class TakUI:
             def worker():
                 try:
                     tok = self.ctx.settings.get("github.pat", "")
-                    dest = str(Path(default_workspace_root()) /
-                               url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"))
+                    from ..core import projects as projects_mod
+                    name = projects_mod.sanitize_project_name(
+                        url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+                        or "repo")
+                    dest = str(projects_mod.projects_root() / name)
                     self.ctx.git.clone(url, dest, token=tok)
-                    self.ctx.open_workspace(dest)
+                    self.ctx.open_project(name)
                     self.render_sidebar("explorer")
-                    self.ctx.log(f"cloned -> {dest}")
+                    self._flash(f"cloned into project '{name}'")
                 except Exception as exc:
                     self.ctx.log(f"clone: {exc}")
             threading.Thread(target=worker, daemon=True).start()

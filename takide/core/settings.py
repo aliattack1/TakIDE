@@ -14,7 +14,7 @@ DEFAULTS: dict[str, Any] = {
     "word_wrap": False,
     "minimap": True,
     "auto_save_minutes": 2,
-    "recent_workspaces": [],
+    "active_project": None,        # name of the open project folder
     "git": {"username": "", "email": ""},
     "github": {"pat": "", "user": ""},
     "termux": {"enabled": True, "bridge_port": 9099, "allow_pkg_install": True},
@@ -77,13 +77,6 @@ class Settings:
                 pass
 
     # ----------------------------------------------------------- helpers
-    def add_recent_workspace(self, path: str) -> None:
-        recents: List[str] = list(self.get("recent_workspaces", []) or [])
-        if path in recents:
-            recents.remove(path)
-        recents.insert(0, path)
-        self.set("recent_workspaces", recents[:12])
-
     def remember_opened(self, doc_path: str) -> None:
         opened: List[str] = list(self.get("last_opened", []) or [])
         if doc_path in opened:

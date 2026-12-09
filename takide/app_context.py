@@ -21,6 +21,7 @@ from .core.httpserver import LoopServer, start_loop_server
 from .core.i18n import tr
 from .core.settings import Settings
 from .core.platform import default_workspace_root, is_android
+from .core import projects as projects_mod
 from .workspace.documents import DocumentStore
 from .workspace.fs import LocalTree, FsError
 from .workspace.languages import lang_of
@@ -47,10 +48,9 @@ class AppContext:
         self.git: Optional[GitRepo] = None
         self.remote: Optional[RemoteTree] = None
         self.remote_name: Optional[str] = None
-        # set by open_workspace(): False when the active workspace sits in
-        # Android shared storage AND fails the write probe — the UI offers
-        # migration to app storage in that state (EPERM on file create).
-        self.shared_storage_writable: bool = True
+        # name of the open project (projects live only in app-scoped
+        # storage — no picker, no shared storage, no permissions)
+        self.project_name: Optional[str] = None
 
         self.runtimes = RuntimeManager(on_log=self.log, settings=self.settings)
         self.termux = TermuxBridge(
@@ -103,113 +103,62 @@ class AppContext:
                    key=lambda p: Path(p).stat().st_mtime if Path(p).exists() else 0)
         return best
 
-    async def pick_directory(self) -> Optional[str]:
-        """Open the OS directory picker; returns a local path or None.
-
-        Bug fixed here: this used `ft.FilePicker(page=self.page)`, but
-        FilePicker.__init__ has no `page` kwarg in flet 1.x — the TypeError
-        was swallowed by the except, picker stayed None, and the "Open
-        workspace" button silently did NOTHING on Android. Construct
-        plain, append to page.services (that is what binds it to the page),
-        then await the dialog.
-        """
-        try:
-            import flet as ft
-            picker = ft.FilePicker() if getattr(self, "page", None) else None
-        except Exception:
-            picker = None
-        if picker is None:
-            return None
-        self.page.services.append(picker)
-        try:
-            path = await picker.get_directory_path(
-                initial_directory=str(default_workspace_root()))
-        except Exception:
-            return None
-        finally:
-            try:
-                self.page.services.remove(picker)
-            except Exception:
-                pass
-        return path
-
     def status(self, msg: str) -> None:
         bus.publish(EV_STATUS, message=msg)
 
-    # ------------------------------------------------------------- workspace
+    # ------------------------------------------------------------- projects
     def open_workspace(self, root: str) -> None:
-        from .core.platform import is_scoped_storage
+        """Open an arbitrary directory as the active tree. Tests and
+        internal callers use this; the UI never does — user-facing
+        workspace selection is ONLY open_project (app-scoped storage)."""
         self.tree = LocalTree(root)
         self.workspace_root = str(Path(root).resolve())
         self.docs = DocumentStore(self.tree)
         self.git = GitRepo(self.workspace_root, settings=self.settings)
         self.remote = None
         self.remote_name = None
-        self.settings.add_recent_workspace(self.workspace_root)
-        if is_scoped_storage(self.workspace_root):
-            # shared storage: verify we can actually CREATE files there;
-            # if not, remember it so the UI can OFFER migration (the old
-            # behavior only set a status-line message that scrolled away —
-            # the user then hit EPERM on new-file with no way forward).
-            try:
-                probe = Path(self.workspace_root) / ".takide-write-probe"
-                probe.write_bytes(b"")
-                probe.unlink()
-                self.shared_storage_writable = True
-                self.status(f"workspace: {Path(self.workspace_root).name}"
-                            " (shared storage, limited writes)")
-            except Exception as exc:
-                self.shared_storage_writable = False
-                self.log(f"scoped storage not writable: {exc}")
-                self.status("⚠ shared storage is read-only here — "
-                            "migrate to app storage (see dialog)")
-                bus.publish(EV_STATUS, message="read-only workspace")
-        else:
-            self.shared_storage_writable = True
-            self.status(f"workspace: {Path(self.workspace_root).name}")
+        self.project_name = None
+        self.status(f"workspace: {Path(self.workspace_root).name}")
 
-    def migrate_workspace_to_app_storage(self) -> Optional[str]:
-        """Copy the whole shared-storage workspace into app-private
-        storage and make it the active workspace. Returns the new root
-        (None on failure). This is the EPERM fix: app dirs need no
-        permissions, so file creation always works after migration."""
-        from .core.platform import default_workspace_root
-        if not self.workspace_root:
-            return None
-        src = Path(self.workspace_root)
-        dst_root = default_workspace_root()
-        dst = dst_root / f"{src.name}-migrated"
-        try:
-            if dst.exists():
-                # keep any earlier migration, make this one unique
-                dst = dst_root / f"{src.name}-migrated-{int(time.time())}"
-            import shutil
-            shutil.copytree(src, dst,
-                            ignore=shutil.ignore_patterns(
-                                ".takide-write-probe", "*.takide-tmp"))
-        except Exception as exc:
-            self.log(f"migration failed: {exc}")
-            return None
-        self.open_workspace(str(dst))
-        return str(dst)
+    def open_project(self, name: str) -> None:
+        """Open a project by name as the active workspace. Projects live
+        only under projects_root() (app-scoped storage — always writable,
+        zero permissions), so unlike the old arbitrary-path workspaces
+        there is no scoped-storage probe, no migration offer and no
+        All-files-access grant flow anymore."""
+        proj = projects_mod.projects_root() / projects_mod.sanitize_project_name(name)
+        proj.mkdir(parents=True, exist_ok=True)
+        self.tree = LocalTree(str(proj))
+        self.workspace_root = str(proj.resolve())
+        self.docs = DocumentStore(self.tree)
+        self.git = GitRepo(self.workspace_root, settings=self.settings)
+        self.remote = None
+        self.remote_name = None
+        self.project_name = proj.name
+        projects_mod.set_active_project(self.project_name, self.settings)
+        self.status(f"project: {self.project_name}")
 
-    def probe_workspace_writable(self) -> bool:
-        """Create+delete a probe file to test whether the active
-        workspace accepts new files RIGHT NOW (i.e. after the user
-        granted All-files access outside the app). Also refreshes
-        shared_storage_writable so the UI stops offering migration."""
-        if not self.workspace_root:
-            return False
-        try:
-            probe = Path(self.workspace_root) / ".takide-write-probe"
-            probe.write_bytes(b"")
-            probe.unlink()
-            self.shared_storage_writable = True
-            return True
-        except Exception as exc:
-            self.log(f"probe: {exc}")
-            self.shared_storage_writable = False
-            return False
+    def open_active_project(self) -> str:
+        """Open the saved active project on startup — creating 'Default'
+        on a fresh install — and return its name."""
+        name = projects_mod.active_project(self.settings)
+        self.open_project(name)
+        return name
+
+    def create_project(self, name: str) -> str:
+        """Create a new project folder + starter files and open it."""
+        final = projects_mod.create_project(name, self.settings)
+        self.open_project(final)
+        return final
+
+    def delete_project(self, name: str) -> None:
+        """Delete a project folder; fall back to the first remaining
+        project (or a fresh Default) so the app never has no workspace."""
+        projects_mod.delete_project(name, self.settings)
+        self.open_active_project()
+
+    def list_projects(self) -> list[str]:
+        return projects_mod.list_projects()
 
     def open_remote(self, profile: dict) -> None:
         """Connect an SSH host AND make it the active workspace tree, so the
@@ -239,9 +188,7 @@ class AppContext:
                 pass
         self.remote = None
         self.remote_name = None
-        last = self.settings.get("recent_workspaces", [])
-        if last and Path(last[0]).is_dir():
-            self.open_workspace(last[0])
+        self.open_active_project()
         self.status("remote closed — local workspace active")
 
     # ------------------------------------------------------------------ run

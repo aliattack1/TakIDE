@@ -54,27 +54,20 @@ usesCleartextTraffic = true
 # permissions the IDE needs:
 # - INTERNET + ACCESS_NETWORK_STATE: Open VSX marketplace, git push/pull,
 #   GitHub API, remote SSH, extension downloads
-# - storage (scoped via app dirs + SAF; WRITE_EXTERNAL only up to SDK 32)
 # - FOREGROUND_SERVICE: keep the loopback editor server + termux bridge
 #   alive while the app is backgrounded during long runs
+# NO storage permissions at all: the app only touches its own app-scoped
+# storage (projects live under the app's data dir — see
+# takide/core/projects.py), which every Android version grants by
+# default. The old READ/WRITE_EXTERNAL + MANAGE_EXTERNAL_STORAGE (the
+# "All files access" toggle that never showed / never granted cleanly)
+# are gone along with the shared-storage workspaces that needed them.
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
 "android.permission.ACCESS_NETWORK_STATE" = true
 "android.permission.FOREGROUND_SERVICE" = true
 "android.permission.POST_NOTIFICATIONS" = true
-# flet's pyproject parser requires a boolean OR an inline table for each
-# permission — a plain string ("maxSdkVersion=32") made `flet build apk`
-# die with "Invalid Android permission value ... Expected boolean or
-# inline table" before any Flutter step ran. Inline table is the value
-# form that serializes maxSdkVersion into the merged AndroidManifest.
-"android.permission.READ_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
-"android.permission.WRITE_EXTERNAL_STORAGE" = { maxSdkVersion = 32 }
 "android.permission.WAKE_LOCK" = true
-# All-files-access (Android 11+): lets users open /storage/emulated/0 as a
-# real workspace — the file-create EPERM on 'untitled.py.takide-tmp' was
-# exactly this missing permission. Requires a Play-Store justification
-# for distribution, but this app is side-loaded, so it is appropriate.
-"android.permission.MANAGE_EXTERNAL_STORAGE" = true
 
 # package visibility (Android 11+ <queries>) so Termux components AND the
 # Myket store can be detected/launched:
@@ -91,18 +84,5 @@ packages = [
     "ir.mservices.market",
 ]
 
-# visibility for the package: scheme (app-details deep link): the
-# migration dialog's 'Grant all-files access' button opens this app's
-# page in system settings via "package:com.takide.takide" (the REAL
-# applicationId — flet derives it from org + project name; see
-# takide/core/platform.py APP_ID). Android 11+ requires declaring the
-# VIEW intent for the package scheme, or the launch silently fails
-# (can_launch_url returns false). Schema note: scheme lives INSIDE a
-# data inline-table (a top-level scheme key makes `flet build apk`
-# die with "Invalid ...queries.intent[1].scheme").
 [[tool.flet.android.queries.intent]]
 action = "com.termux.RUN_COMMAND"
-
-[[tool.flet.android.queries.intent]]
-action = "android.intent.action.VIEW"
-data = { scheme = "package" }
