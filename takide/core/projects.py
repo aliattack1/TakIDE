@@ -111,7 +111,13 @@ def set_active_project(name: str, settings: Settings) -> None:
 
 def active_project(settings: Settings) -> str:
     """The project to open on launch: the saved one if its folder still
-    exists, else the first existing one, else a fresh 'Default'."""
+    exists, else the first existing one, else a fresh 'Default'.
+
+    Never raises: if the storage root is unwritable (should be
+    impossible — default_workspace_root only returns write-probed
+    candidates — but a read-only filesystem or a full disk can still
+    bite), degrade to the Default NAME and let open_workspace surface
+    the error as a status message instead of the flet crash screen."""
     saved = settings.get("active_project")
     projects = list_projects()
     if saved and saved in projects:
@@ -119,7 +125,10 @@ def active_project(settings: Settings) -> str:
     if projects:
         set_active_project(projects[0], settings)
         return projects[0]
-    return create_project(DEFAULT_PROJECT, settings)
+    try:
+        return create_project(DEFAULT_PROJECT, settings)
+    except Exception:
+        return DEFAULT_PROJECT
 
 
 def active_project_dir(settings: Settings) -> Path:

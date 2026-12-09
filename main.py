@@ -32,6 +32,11 @@ async def app_main(page: ft.Page):
         docs_dir = await storage.get_application_documents_directory()
         if docs_dir:
             ctx.docs_dir = Path(docs_dir)
+            # pin project storage to the app documents dir — the one
+            # app-scoped anchor flet actually resolves on device (HOME
+            # is /data in the app process; deriving from it EPERMs)
+            from takide.core.platform import set_workspace_root
+            set_workspace_root(ctx.docs_dir / "projects")
             from takide.core.settings import Settings
             ctx.settings = Settings(ctx.docs_dir / "takide_settings.json")
             ctx.termux = TermuxBridge(

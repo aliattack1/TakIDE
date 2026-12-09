@@ -150,6 +150,62 @@ def test_projects_model(tmp: Path, monkeypatch):
     assert pm.sanitize_project_name("../../etc") == ".._.._etc"
 
 
+def test_android_package_detection(monkeypatch):
+    """/proc/self/cmdline package parsing: the on-device crash came from
+    is_android() missing the app process entirely (ANDROID_ROOT unset
+    there, the old probe checked link64 — a typo for linker64)."""
+    from takide.core import platform as p
+    parse = p._package_from_cmdline
+    assert parse(b"com.takide.takide\0") == "com.takide.takide"
+    # process-name form used by serious_python workers
+    assert parse(b"com.takide.takide:python\0") == "com.takide.takide"
+    # Termux interpreter is a DIFFERENT app's runtime — not this app
+    assert parse(b"/data/data/com.termux/files/usr/bin/python3\0") is None
+    # plain desktop process
+    assert parse(b"python3\0script.py\0") is None
+    # another package's process
+    assert parse(b"com.whatsapp\0MainActivity\0") == "com.whatsapp"
+
+    # is_android stays False on the desktop test runner
+    monkeypatch.delenv("ANDROID_ROOT", raising=False)
+    assert not p.is_android()
+
+
+def test_workspace_root_never_unwritable(tmp: Path, monkeypatch):
+    """default_workspace_root() must return a path we can actually
+    write to. The on-device crash was exactly this contract broken:
+    HOME=/data in the app process + failed ANDROID detection produced
+    mkdir /data/TakProjects → EPERM crash screen. Regression: with the
+    Android branch taken and every Android candidate unwritable, the
+    tempdir fallback must save startup, not raise."""
+    from takide.core import platform as p
+
+    monkeypatch.setenv("HOME", str(tmp / "fakehome"))  # irrelevant here
+    monkeypatch.setattr(p, "is_android", lambda: True)
+    monkeypatch.setattr(p, "_android_package", lambda: "com.takide.takide")
+
+    ro = tmp / "readonly"
+    ro.mkdir()
+    ro.chmod(0o500)  # r-x: no creates inside
+
+    # every on-device candidate dir resolves into the readonly tree
+    real_probe = p._probe_writable
+
+    def probe_ro(base):
+        base = Path(ro) / base.name
+        return real_probe(base)
+
+    monkeypatch.setattr(p, "_probe_writable", probe_ro)
+
+    root = p.default_workspace_root()
+    # contract: whatever came back is writable (tempdir fallback won)
+    root.mkdir(parents=True, exist_ok=True)
+    probe = root / ".write-probe"
+    probe.write_bytes(b"")
+    probe.unlink()
+    assert str(root) != "/data/TakProjects"
+
+
 # ------------------------------------------------------------- http server
 def test_http_api_and_static(tmp: Path):
     ctx = AppContext(tmp / "docs", Path(__file__).parent.parent / "assets",

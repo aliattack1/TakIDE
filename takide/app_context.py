@@ -140,9 +140,16 @@ class AppContext:
 
     def open_active_project(self) -> str:
         """Open the saved active project on startup — creating 'Default'
-        on a fresh install — and return its name."""
+        on a fresh install — and return its name. Storage errors are
+        logged and degraded (empty tree + status message), because a
+        startup exception here once produced the flet crash screen
+        ('/data/TakProjects' EPERM)."""
         name = projects_mod.active_project(self.settings)
-        self.open_project(name)
+        try:
+            self.open_project(name)
+        except Exception as exc:
+            self.log(f"open project '{name}' failed: {exc}")
+            self.status(f"storage error — project '{name}' not opened")
         return name
 
     def create_project(self, name: str) -> str:

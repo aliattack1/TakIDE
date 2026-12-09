@@ -902,8 +902,15 @@ class TakUI:
         # autosave loop
         page.run_task(self._autosave_loop)
         # open the active project — app-scoped storage only, so this
-        # always succeeds (no picker, no permissions, no migration offer)
-        self.ctx.open_active_project()
+        # always succeeds (no picker, no permissions, no migration offer).
+        # Belt & braces: a storage hiccup must degrade to a status
+        # message + empty tree, never the flet error screen (the
+        # '/data/TakProjects' crash of the previous build).
+        try:
+            self.ctx.open_active_project()
+        except Exception as exc:
+            self.ctx.log(f"startup project open failed: {exc}")
+            self.set_status(f"storage error — see log ({exc})")
         self.render_sidebar("explorer")
 
     async def _autosave_loop(self) -> None:
