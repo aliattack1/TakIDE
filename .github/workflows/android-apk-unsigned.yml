@@ -62,7 +62,7 @@ jobs:
 
       - name: Pre-fetch serious_python (warm Flutter + pub cache)
         if: steps.gate.outputs.skip != 'true'
-        run: flet build apk --verbose --yes --arch arm64-v8a || true
+        run: flet build apk --splash-color "#052850" --verbose --yes --arch arm64-v8a || true
         # `|| true` on purpose: this step only warms caches. It also surfaces
         # pyproject errors early — the permission-table bug was first visible
         # here ("Invalid Android permission value ... Expected boolean or
@@ -87,6 +87,7 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         run: |
           flet build apk --verbose --yes \
+            --splash-color "#052850" \
             --arch arm64-v8a \
             --build-number ${{ github.run_number }} \
             --flutter-build-args=--android-skip-build-dependency-validation
